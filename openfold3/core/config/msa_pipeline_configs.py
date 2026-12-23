@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from enum import StrEnum
+from pathlib import Path
 from typing import Annotated
 
+from biotite.structure import AtomArray
 from pydantic import BaseModel, BeforeValidator, DirectoryPath, FilePath
 
 from openfold3.core.config.config_utils import (
@@ -30,19 +33,37 @@ class MsaChainDataTrain(BaseModel):
     """Training input for a single chain in the MSA sample processor pipeline."""
 
     molecule_type: Annotated[MoleculeType, BeforeValidator(_convert_molecule_type)]
-    alignment_representative_id: str
+    alignment_representative_id: str | None
+
+
+class MsaKind(StrEnum):
+    """The kinds of MSA a chain can be given: main MSAs, stacked per chain, and
+    paired MSAs, whose rows are aligned across the chains of a complex."""
+
+    MAIN = "main"
+    PAIRED = "paired"
 
 
 class MsaChainDataInference(BaseModel):
     """Inference input for a single chain in the MSA sample processor pipeline."""
 
     molecule_type: MoleculeType
+    sequence: str | None = None
     paired_msa_file_paths: (
         Annotated[list[FilePath | DirectoryPath], BeforeValidator(_ensure_list)] | None
     ) = None
     main_msa_file_paths: (
         Annotated[list[FilePath | DirectoryPath], BeforeValidator(_ensure_list)] | None
     ) = None
+
+    def msa_file_paths(self, msa_kind: MsaKind) -> list[Path]:
+        """The MSA file paths given for `msa_kind`, or an empty list."""
+        paths = (
+            self.main_msa_file_paths
+            if msa_kind is MsaKind.MAIN
+            else self.paired_msa_file_paths
+        )
+        return paths or []
 
 
 class MsaSampleProcessorInputTrain(BaseModel):
@@ -54,6 +75,7 @@ class MsaSampleProcessorInputTrain(BaseModel):
     def create_from_dataset_cache_entry(
         cls,
         dataset_cache_entry: DatasetChainData,
+        atom_array: AtomArray,
         default_moltype: MoleculeType | None = None,
         default_alignment_representative_id: str | None = None,
     ):
@@ -72,13 +94,26 @@ class MsaSampleProcessorInputTrain(BaseModel):
                 molecule_type=molecule_type,
                 alignment_representative_id=alignment_representative_id,
             )
+
+        # Subset to chains present in the cropped atom array
+        msa_chain_data = {
+            cid: cdata
+            for cid, cdata in msa_chain_data.items()
+            if cid in sorted(set(atom_array.chain_id.tolist()))
+        }
         return cls(msa_chain_data=msa_chain_data)
+
+
+# Names a query in MSA messages when it has none. Queries loaded through an
+# InferenceQuerySet are always named after their key, but a Query can also be
+# built directly without a name.
+UNNAMED_QUERY = "<unnamed>"
 
 
 class MsaSampleProcessorInputInference(BaseModel):
     """Dict-based expanded view of inference_query_format.query containing MSA data."""
 
-    query_name: str | None = None
+    query_name: str
     msa_chain_data: dict[str, MsaChainDataInference]
     use_msas: bool
     use_paired_msas: bool
@@ -91,11 +126,12 @@ class MsaSampleProcessorInputInference(BaseModel):
             for chain_id in chain.chain_ids:
                 msa_chain_data[chain_id] = MsaChainDataInference(
                     molecule_type=chain.molecule_type,
+                    sequence=chain.sequence,
                     paired_msa_file_paths=chain.paired_msa_file_paths,
                     main_msa_file_paths=chain.main_msa_file_paths,
                 )
         return cls(
-            query_name=inference_query.query_name,
+            query_name=inference_query.query_name or UNNAMED_QUERY,
             msa_chain_data=msa_chain_data,
             use_msas=inference_query.use_msas,
             use_paired_msas=inference_query.use_paired_msas,

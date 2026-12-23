@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import textwrap
+from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
-import pytest  # noqa: F401  - used for pytest tmp fixture
+import pytest
 
 from openfold3.core.config import config_utils
 from openfold3.core.data.framework.data_module import (
@@ -26,14 +28,21 @@ from openfold3.core.data.pipelines.preprocessing.template import (
 )
 from openfold3.core.data.tools.colabfold_msa_server import MsaComputationSettings
 from openfold3.projects.of3_all_atom.config.dataset_configs import (
+    DATASET_CONFIG_REGISTRY,
     InferenceDatasetSpec,
     InferenceJobConfig,
     TrainingDatasetPaths,
     TrainingDatasetSpec,
+    WeightedPDBConfig,
 )
 from openfold3.projects.of3_all_atom.config.inference_query_format import (
     InferenceQuerySet,
 )
+
+
+def test_register_dataset_config_returns_decorated_class():
+    assert isinstance(WeightedPDBConfig, type)
+    assert DATASET_CONFIG_REGISTRY.get("WeightedPDBDataset") is WeightedPDBConfig
 
 
 class TestOF3DatasetConfigConstruction:
@@ -47,22 +56,28 @@ class TestOF3DatasetConfigConstruction:
             weight: 0.37
             config:
                 crop:
-                    token_budget: 10
-                    crop_weights:
-                        contiguous: 0.33
-                        spatial: 0.33
-                        spatial_interface: 0.33
+                    token_crop:
+                        token_budget: 10
+                        crop_weights:
+                            contiguous: 0.33
+                            spatial: 0.33
+                            spatial_interface: 0.33
+                    chain_crop:
+                        enabled: true
+                        n_chains: 7
+                        interface_distance_threshold: 12.5
+                        ligand_inclusion_distance: 4.5
                 dataset_paths:
-                    alignments_directory: None 
-                    alignment_array_directory: {tmp_path} 
-                    dataset_cache_file: {test_dummy_file} 
+                    alignments_directory: None
+                    alignment_array_directory: {tmp_path}
+                    dataset_cache_file: {test_dummy_file}
                     target_structure_file_format: npz
-                    target_structures_directory: {tmp_path} 
+                    target_structures_directory: {tmp_path}
                     reference_molecule_directory: {tmp_path}
-                    template_cache_directory: {tmp_path} 
-                    template_structures_directory: {tmp_path} 
-                    template_file_format: npz
-                    ccd_file: None 
+                    template_cache_directory: {tmp_path}
+                    template_structures_directory: {tmp_path}
+                    template_file_format: cif
+                    ccd_file: None
         """)
         test_yaml_file = tmp_path / "runner.yml"
         test_yaml_file.write_text(test_yaml_str)
@@ -77,20 +92,29 @@ class TestOF3DatasetConfigConstruction:
             "config": {
                 "crop": {
                     # based on yaml specified settings
-                    "token_budget": 10,
-                    "crop_weights": {
-                        "contiguous": 0.33,
-                        "spatial": 0.33,
-                        "spatial_interface": 0.33,
+                    "token_crop": {
+                        "enabled": True,
+                        "token_budget": 10,
+                        "crop_weights": {
+                            "contiguous": 0.33,
+                            "spatial": 0.33,
+                            "spatial_interface": 0.33,
+                        },
                     },
-                    # based on default dataset settings
-                    "sample_weights": {
-                        "a_prot": 3.0,
-                        "a_nuc": 3.0,
-                        "a_ligand": 1.0,
-                        "w_chain": 0.5,
-                        "w_interface": 1.0,
+                    "chain_crop": {
+                        "enabled": True,
+                        "n_chains": 7,
+                        "interface_distance_threshold": 12.5,
+                        "ligand_inclusion_distance": 4.5,
                     },
+                },
+                # based on default dataset settings
+                "sample_weights": {
+                    "a_prot": 3.0,
+                    "a_nuc": 3.0,
+                    "a_ligand": 1.0,
+                    "w_chain": 0.5,
+                    "w_interface": 1.0,
                 },
                 "dataset_paths": {
                     "alignments_directory": None,
@@ -101,7 +125,7 @@ class TestOF3DatasetConfigConstruction:
                     "reference_molecule_directory": tmp_path,
                     "template_cache_directory": tmp_path,
                     "template_structures_directory": tmp_path,
-                    "template_file_format": "npz",
+                    "template_file_format": "cif",
                     "ccd_file": None,
                 },
             },
@@ -115,20 +139,20 @@ class TestOF3DatasetConfigConstruction:
         test_yaml_str = textwrap.dedent(f"""\
             name: dataset1
             mode: train
-            dataset_class: ProteinMonomerDataset 
+            dataset_class: ProteinMonomerDataset
             weight: 0.5
             config:
                 dataset_paths:
                     alignments_directory: none
-                    alignment_array_directory: {tmp_path} 
-                    dataset_cache_file: {test_dummy_file} 
+                    alignment_array_directory: {tmp_path}
+                    dataset_cache_file: {test_dummy_file}
                     target_structure_file_format: npz
-                    target_structures_directory: {tmp_path} 
+                    target_structures_directory: {tmp_path}
                     reference_molecule_directory: {tmp_path}
-                    template_cache_directory: {tmp_path} 
-                    template_structures_directory: {tmp_path} 
-                    template_file_format: npz
-                    ccd_file: None 
+                    template_cache_directory: {tmp_path}
+                    template_structures_directory: {tmp_path}
+                    template_file_format: cif
+                    ccd_file: None
         """)
         test_yaml_file = tmp_path / "runner.yml"
         test_yaml_file.write_text(test_yaml_str)
@@ -160,7 +184,7 @@ class TestOF3DatasetConfigConstruction:
                     "reference_molecule_directory": tmp_path,
                     "template_cache_directory": tmp_path,
                     "template_structures_directory": tmp_path,
-                    "template_file_format": "npz",
+                    "template_file_format": "cif",
                     "ccd_file": None,
                 },
             },
@@ -174,20 +198,20 @@ class TestOF3DatasetConfigConstruction:
         test_yaml_str = textwrap.dedent(f"""\
             name: dataset1
             mode: train
-            dataset_class: DisorderedPDBDataset 
+            dataset_class: DisorderedPDBDataset
             weight: 0.02
             config:
                 dataset_paths:
                     alignments_directory: none
-                    alignment_array_directory: {tmp_path} 
-                    dataset_cache_file: {test_dummy_file} 
+                    alignment_array_directory: {tmp_path}
+                    dataset_cache_file: {test_dummy_file}
                     target_structure_file_format: npz
-                    target_structures_directory: {tmp_path} 
+                    target_structures_directory: {tmp_path}
                     reference_molecule_directory: {tmp_path}
-                    template_cache_directory: {tmp_path} 
-                    template_structures_directory: {tmp_path} 
+                    template_cache_directory: {tmp_path}
+                    template_structure_array_directory: {tmp_path}
                     template_file_format: npz
-                    ccd_file: None 
+                    ccd_file: None
         """)
         test_yaml_file = tmp_path / "runner.yml"
         test_yaml_file.write_text(test_yaml_str)
@@ -208,7 +232,7 @@ class TestOF3DatasetConfigConstruction:
                     "target_structure_file_format": "npz",
                     "reference_molecule_directory": tmp_path,
                     "template_cache_directory": tmp_path,
-                    "template_structures_directory": tmp_path,
+                    "template_structure_array_directory": tmp_path,
                     "template_file_format": "npz",
                     "ccd_file": None,
                 },
@@ -256,6 +280,89 @@ class TestOF3DatasetConfigConstruction:
                     "target_structures_directory": tmp_path,
                     "target_structure_file_format": "npz",
                     "reference_molecule_directory": tmp_path,
+                }
+            )
+
+    def test_dataset_config_with_no_template_paths(self, tmp_path):
+        """Test that dataset configs work when template paths are None."""
+        test_dummy_file = tmp_path / "test.json"
+        test_dummy_file.write_text("test")
+
+        with pytest.warns(UserWarning, match="No template paths provided"):
+            config = TrainingDatasetPaths.model_validate(
+                {
+                    "alignments_directory": None,
+                    "alignment_array_directory": tmp_path,
+                    "dataset_cache_file": test_dummy_file,
+                    "target_structures_directory": tmp_path,
+                    "target_structure_file_format": "npz",
+                    "reference_molecule_directory": tmp_path,
+                    "template_structures_directory": None,
+                    "template_structure_array_directory": None,
+                    "template_file_format": None,
+                }
+            )
+
+        assert config.template_structures_directory is None
+        assert config.template_structure_array_directory is None
+
+    def test_error_if_both_template_paths_set(self, tmp_path):
+        test_dummy_file = tmp_path / "test.json"
+        test_dummy_file.write_text("test")
+        with pytest.raises(ValueError, match="Only one template path"):
+            TrainingDatasetPaths.model_validate(
+                {
+                    "alignments_directory": None,
+                    "alignment_array_directory": tmp_path,
+                    "dataset_cache_file": test_dummy_file,
+                    "target_structures_directory": tmp_path,
+                    "target_structure_file_format": "npz",
+                    "reference_molecule_directory": tmp_path,
+                    "template_structures_directory": tmp_path,
+                    "template_structure_array_directory": tmp_path,
+                    "template_file_format": "cif",
+                }
+            )
+
+    def test_error_if_invalid_template_file_format_for_structures_directory(
+        self, tmp_path
+    ):
+        test_dummy_file = tmp_path / "test.json"
+        test_dummy_file.write_text("test")
+        with pytest.raises(
+            ValueError, match="template_file_format must be one of: cif, pdb"
+        ):
+            TrainingDatasetPaths.model_validate(
+                {
+                    "alignments_directory": None,
+                    "alignment_array_directory": tmp_path,
+                    "dataset_cache_file": test_dummy_file,
+                    "target_structures_directory": tmp_path,
+                    "target_structure_file_format": "npz",
+                    "reference_molecule_directory": tmp_path,
+                    "template_structures_directory": tmp_path,
+                    "template_structure_array_directory": None,
+                    "template_file_format": "pkl",
+                }
+            )
+
+    def test_error_if_invalid_template_file_format_for_array_directory(self, tmp_path):
+        test_dummy_file = tmp_path / "test.json"
+        test_dummy_file.write_text("test")
+        with pytest.raises(
+            ValueError, match="template_file_format must be one of: pkl, npz"
+        ):
+            TrainingDatasetPaths.model_validate(
+                {
+                    "alignments_directory": None,
+                    "alignment_array_directory": tmp_path,
+                    "dataset_cache_file": test_dummy_file,
+                    "target_structures_directory": tmp_path,
+                    "target_structure_file_format": "npz",
+                    "reference_molecule_directory": tmp_path,
+                    "template_structures_directory": None,
+                    "template_structure_array_directory": tmp_path,
+                    "template_file_format": "cif",
                 }
             )
 
@@ -311,6 +418,7 @@ class TestInferenceConfigConstruction:
             use_templates=False,
             msa_computation_settings=MsaComputationSettings(),
         )
+        assert data_module.prepare_data_per_node is False
 
         data_module.prepare_data()
         data_module.setup()
@@ -322,3 +430,42 @@ class TestInferenceConfigConstruction:
         assert len(dataloader) == 1
         it = iter(dataloader)
         next(it)  # this is currently causing a segfault in Py3.13
+
+    def test_setup_broadcasts_query_and_template_settings(self):
+        rank_zero_query_set = object()
+        rank_zero_template_settings = object()
+        data_module = object.__new__(InferenceDataModule)
+        data_module.use_templates = True
+        data_module.inference_config = SimpleNamespace(
+            query_set=object(),
+            template_preprocessor_settings=object(),
+        )
+
+        def broadcast_rank_zero_state(state, src):
+            assert src == 0
+            state[:] = [rank_zero_query_set, rank_zero_template_settings]
+
+        with (
+            patch.object(
+                InferenceDataModule,
+                "world_size",
+                new_callable=PropertyMock,
+                return_value=2,
+            ),
+            patch(
+                "openfold3.core.data.framework.data_module.dist.get_rank",
+                return_value=1,
+            ),
+            patch(
+                "openfold3.core.data.framework.data_module.dist.broadcast_object_list",
+                side_effect=broadcast_rank_zero_state,
+            ),
+            patch("openfold3.core.data.framework.data_module.DataModule.setup"),
+        ):
+            data_module.setup()
+
+        assert data_module.inference_config.query_set is rank_zero_query_set
+        assert (
+            data_module.inference_config.template_preprocessor_settings
+            is rank_zero_template_settings
+        )

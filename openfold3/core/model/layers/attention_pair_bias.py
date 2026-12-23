@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Advanced Micro Devices, Inc.
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +15,8 @@
 # limitations under the License.
 
 """Attention layer with pair bias."""
+
+from typing import cast
 
 import torch
 from ml_collections import ConfigDict
@@ -33,8 +36,7 @@ from openfold3.core.utils.tensor_utils import permute_final_dims
 class AttentionPairBias(nn.Module):
     """Attention layer with pair bias.
 
-    Implements AF3 Algorithm 24 for the trunk, where no sequence local
-    or adaptive layernorm are needed by default.
+    Implements AF3 Algorithm 24 for the trunk.
     """
 
     def __init__(
@@ -46,10 +48,9 @@ class AttentionPairBias(nn.Module):
         c_z: int,
         c_hidden: int,
         no_heads: int,
-        use_ada_layer_norm: bool = False,
         gating: bool = True,
         inf=1e9,
-        linear_init_params: ConfigDict | None = None,
+        linear_init_params: ConfigDict | None = lin_init.att_pair_bias_init,
     ):
         """
         Args:
@@ -67,8 +68,6 @@ class AttentionPairBias(nn.Module):
                 Per-head hidden dimension
             no_heads:
                 Number of attention heads
-            use_ada_layer_norm:
-                Whether to apply AdaLN-Zero conditioning
             gating:
                 Whether the output should be gated using query data
             inf:
@@ -83,25 +82,7 @@ class AttentionPairBias(nn.Module):
         self.c_z = c_z
         self.inf = inf
 
-        self.use_ada_layer_norm = use_ada_layer_norm
-
-        if linear_init_params is None:
-            linear_init_params = (
-                lin_init.diffusion_att_pair_bias_init
-                if self.use_ada_layer_norm
-                else lin_init.att_pair_bias_init
-            )
-
-        if self.use_ada_layer_norm:
-            self.layer_norm_a = AdaLN(
-                c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
-            )
-
-            self.linear_ada_out = Linear(
-                self.c_s, self.c_q, **linear_init_params.linear_ada_out
-            )
-        else:
-            self.layer_norm_a = LayerNorm(c_in=self.c_q)
+        self.layer_norm_a = LayerNorm(c_in=self.c_q)
 
         self.layer_norm_z = LayerNorm(self.c_z, **linear_init_params.layer_norm_z)
         self.linear_z = Linear(self.c_z, no_heads, **linear_init_params.linear_z)
@@ -121,13 +102,13 @@ class AttentionPairBias(nn.Module):
     def _prep_bias(
         self,
         a: torch.Tensor,
-        z: torch.Tensor | None,
+        z: torch.Tensor,
         mask: torch.Tensor | None,
     ) -> list[torch.Tensor]:
         """
         Args:
             a:
-                [*, N, C_token] Token or atom-level embedding
+                [*, N, C_q] Token or atom-level embedding
             z:
                 [*, N, N, C_z] Pair embedding
             mask:
@@ -168,10 +149,10 @@ class AttentionPairBias(nn.Module):
         self,
         a: torch.Tensor,
         z: torch.Tensor,
-        s: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         use_high_precision_attention: bool = False,
     ) -> torch.Tensor:
@@ -181,21 +162,22 @@ class AttentionPairBias(nn.Module):
                 [*, N, C_q] Token or atom-level embedding
             z:
                 [*, N, N, C_z] Pair embedding
-            s:
-                [*, N, C_s] Single embedding. Used in AdaLN if use_ada_layer_norm is
-                True
             mask:
                 [*, N] Mask for token or atom-level embedding
             use_deepspeed_evo_attention:
                 Whether to use DeepSpeed Evo Attention kernel
+            use_cueq_triangle_kernels:
+                Whether to use CuEquivariance kernels
+            use_triton_triangle_kernels:
+                Whether to use Triton triangle attention kernel
             use_lma:
                 Whether to use LMA
             use_high_precision_attention:
                 Whether to run attention in high precision
-        Returns
+        Returns:
             [*, N, C_q] attention updated token or atom-level embedding
         """
-        a = self.layer_norm_a(a, s) if self.use_ada_layer_norm else self.layer_norm_a(a)
+        a = self.layer_norm_a(a)
 
         biases = self._prep_bias(a=a, z=z, mask=mask)
 
@@ -203,7 +185,11 @@ class AttentionPairBias(nn.Module):
         #  and expects batch and seq dims to exist
         #  Current reshape function only expects missing batch dim
         batch_dims = a.shape[:-2]
-        reshape_for_ds_kernel = use_deepspeed_evo_attention and len(batch_dims) == 1
+        reshape_for_ds_kernel = (
+            use_deepspeed_evo_attention
+            or use_cueq_triangle_kernels
+            or use_triton_triangle_kernels
+        ) and len(batch_dims) == 1
         if reshape_for_ds_kernel:
             a = a.unsqueeze(1)
             biases = [b.unsqueeze(1) for b in biases]
@@ -214,6 +200,7 @@ class AttentionPairBias(nn.Module):
             biases=biases,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             use_high_precision=use_high_precision_attention,
         )
@@ -221,18 +208,64 @@ class AttentionPairBias(nn.Module):
         if reshape_for_ds_kernel:
             a = a.squeeze(1)
 
-        if self.use_ada_layer_norm:
-            a = self.sigmoid(self.linear_ada_out(s)) * a
-
         return a
 
 
-class CrossAttentionPairBias(nn.Module):
-    """Attention layer with pair bias and neighborhood mask.
-    Unlike AttentionPairBias, inputs are blocked for sequence-local attention
-    and AdaLN is applied by default.
+def mask_bias_from_mask(mask: torch.Tensor, inf: float) -> torch.Tensor:
+    """Turn a [*, N] mask into the [*, 1, 1, N] additive attention bias.
 
-    Implements AF3 Algorithm 24.
+    Kept separate from ``build_mask_bias`` so a caller that already has the
+    mask in the right shape -- the pair-bias cache, which folds it in once per
+    rollout -- does not have to fake an ``a`` operand.
+    """
+    return (inf * (mask - 1))[..., None, None, :]
+
+
+def build_mask_bias(
+    a: torch.Tensor,
+    mask: torch.Tensor | None,
+    inf: float,
+    tile_batch: bool = False,
+) -> torch.Tensor | None:
+    """Build the additive mask bias shared by every layer of a block stack.
+
+    Args:
+        a:
+            [*, N, C] Token or atom-level embedding
+        mask:
+            [*, N] Mask for token or atom-level embedding. When None there is
+            nothing to mask and no bias is needed.
+        inf:
+            Large constant used to create mask for attention logits
+        tile_batch:
+            Materialize the mask over the batch dims of ``a``. The DeepSpeed,
+            cuEq, and Triton kernels assert on concrete batch dims, so they need
+            the tiled form. The eager and SDPA paths broadcast a leading
+            singleton instead, which keeps one copy when the rollout sample dim
+            is shared and preserves the stride-zero mask fast path.
+
+    Returns:
+        [*, 1, 1, N] Mask bias, or None if ``mask`` is None.
+    """
+    if mask is None:
+        return None
+
+    if tile_batch:
+        mask = mask.expand((*a.shape[:-2], -1))
+    else:
+        # Pad on the left with singletons so the mask keeps its own batch dims
+        # but broadcasts across any batch dims it does not have (the rollout
+        # sample dim, and the atom stack's block axis).
+        n_lead = max(len(a.shape) - 1 - mask.dim(), 0)
+        mask = mask.reshape((1,) * n_lead + tuple(mask.shape))
+
+    return mask_bias_from_mask(mask=mask, inf=inf)
+
+
+class DiffusionAttentionPairBias(nn.Module):
+    """Attention layer with pair bias.
+
+    Implements AF3 Algorithm 24 for the trunk with adaptive layernorm.
     """
 
     def __init__(
@@ -244,12 +277,9 @@ class CrossAttentionPairBias(nn.Module):
         c_z: int,
         c_hidden: int,
         no_heads: int,
-        use_ada_layer_norm: bool = False,
-        n_query: int | None = None,
-        n_key: int | None = None,
         gating: bool = True,
         inf=1e9,
-        linear_init_params: ConfigDict | None = None,
+        linear_init_params: ConfigDict | None = lin_init.diffusion_att_pair_bias_init,
     ):
         """
         Args:
@@ -267,8 +297,235 @@ class CrossAttentionPairBias(nn.Module):
                 Per-head hidden dimension
             no_heads:
                 Number of attention heads
-            use_ada_layer_norm:
-                Whether to apply AdaLN-Zero conditioning
+            gating:
+                Whether the output should be gated using query data
+            inf:
+                Large constant used to create mask for attention logits
+            linear_init_params:
+                Linear layer initialization parameters
+        """
+        super().__init__()
+
+        self.c_q = c_q
+        self.c_s = c_s
+        self.c_z = c_z
+        self.inf = inf
+
+        self.layer_norm_a = AdaLN(
+            c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
+        )
+
+        self.linear_ada_out = Linear(
+            self.c_s, self.c_q, **linear_init_params.linear_ada_out
+        )
+
+        self.linear_z = Linear(self.c_z, no_heads, **linear_init_params.linear_z)
+
+        self.mha = Attention(
+            c_q=c_q,
+            c_k=c_k,
+            c_v=c_v,
+            c_hidden=c_hidden,
+            no_heads=no_heads,
+            gating=gating,
+            linear_init_params=linear_init_params.mha,
+        )
+
+        self.sigmoid = nn.Sigmoid()
+
+    def project_pair_bias(self, z: torch.Tensor) -> torch.Tensor:
+        """Project a pair embedding to a per-head attention bias.
+
+        Args:
+            z:
+                [*, N, N, C_z] Pair embedding
+
+        Returns:
+            [*, no_heads, N, N] Pair bias. This is the ``permute_final_dims``
+            view and is left strided; ``project_cached_pair_bias`` is the
+            variant for a bias that will be read more than once.
+        """
+        return cast(torch.Tensor, permute_final_dims(self.linear_z(z), [2, 0, 1]))
+
+    def project_cached_pair_bias(self, z: torch.Tensor) -> torch.Tensor:
+        """Project a pair bias that will be reused across denoising steps.
+
+        Args:
+            z:
+                [*, N, N, C_z] Pair embedding
+
+        Returns:
+            [*, no_heads, N, N] Pair bias, materialized contiguously.
+        """
+        # ``permute_final_dims`` yields a view whose last dim has stride
+        # ``no_heads``, so reading it in attention costs roughly 3x the
+        # bandwidth of a contiguous tensor (184-189 GB/s vs 607 GB/s measured
+        # on an RTX 4090). That copy is only worth paying when the bias is read
+        # many times: amortized against ~200 rollout steps it is worth 18.3
+        # ms/step, but paid every step on the uncached path it is a 5%
+        # regression, because there the projection is already bandwidth-bound
+        # on ``z`` and the copy is pure overhead on top of it.
+        return self.project_pair_bias(z).contiguous()
+
+    def _prep_bias(
+        self,
+        z: torch.Tensor,
+        mask_bias: torch.Tensor | None,
+        pair_bias: torch.Tensor | None = None,
+    ) -> list[torch.Tensor]:
+        """
+        Args:
+            z:
+                [*, N, N, C_z] Pair embedding
+            mask_bias:
+                [*, 1, 1, N] Mask bias, or None when there is nothing to mask
+            pair_bias:
+                [*, no_heads, N, N] Precomputed pair bias, or None to project
+                ``z`` here
+
+        Returns:
+            List of bias terms. Includes the pair bias and, when present, the
+            attention mask.
+        """
+        if pair_bias is None:
+            pair_bias = self.project_pair_bias(z)
+
+        if mask_bias is None:
+            return [pair_bias]
+
+        return [mask_bias, pair_bias]
+
+    def forward(
+        self,
+        a: torch.Tensor,
+        z: torch.Tensor,
+        s: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        use_deepspeed_evo_attention: bool = False,
+        use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
+        use_lma: bool = False,
+        use_high_precision_attention: bool = False,
+        mask_bias: torch.Tensor | None = None,
+        pair_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Args:
+            a:
+                [*, N, C_q] Token or atom-level embedding
+            z:
+                [*, N, N, C_z] Pair embedding
+            s:
+                [*, N, C_s] Single embedding. Used in AdaLN.
+            mask:
+                [*, N] Mask for token or atom-level embedding. Ignored when
+                ``mask_bias`` or ``pair_bias`` is given. The cached pair bias
+                already carries the token mask.
+            use_deepspeed_evo_attention:
+                Whether to use DeepSpeed Evo Attention kernel
+            use_cueq_triangle_kernels:
+                Whether to use CuEquivariance kernels
+            use_triton_triangle_kernels:
+                Whether to use Triton triangle attention kernel
+            use_lma:
+                Whether to use LMA
+            use_high_precision_attention:
+                Whether to run attention in high precision
+            mask_bias:
+                [*, 1, 1, N] Mask bias shared across the block stack. Built
+                from ``mask`` when omitted.
+            pair_bias:
+                [*, no_heads, N, N] Pair bias precomputed once per rollout.
+                Projected from ``z`` when omitted.
+        Returns
+            [*, N, C_q] attention updated token or atom-level embedding
+        """
+        a = self.layer_norm_a(a, s)
+
+        if mask_bias is None and pair_bias is None:
+            mask_bias = build_mask_bias(
+                a=a,
+                mask=mask,
+                inf=self.inf,
+                tile_batch=(
+                    use_deepspeed_evo_attention
+                    or use_cueq_triangle_kernels
+                    or use_triton_triangle_kernels
+                ),
+            )
+
+        biases = self._prep_bias(z=z, mask_bias=mask_bias, pair_bias=pair_bias)
+
+        # TODO: Make this less awkward, DS kernel has strict shape asserts
+        #  and expects batch and seq dims to exist
+        #  Current reshape function only expects missing batch dim
+        batch_dims = a.shape[:-2]
+        reshape_for_ds_kernel = (
+            use_deepspeed_evo_attention
+            or use_cueq_triangle_kernels
+            or use_triton_triangle_kernels
+        ) and len(batch_dims) == 1
+        if reshape_for_ds_kernel:
+            a = a.unsqueeze(1)
+            biases = [b.unsqueeze(1) for b in biases]
+
+        a = self.mha(
+            q_x=a,
+            kv_x=a,
+            biases=biases,
+            use_deepspeed_evo_attention=use_deepspeed_evo_attention,
+            use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
+            use_lma=use_lma,
+            use_high_precision=use_high_precision_attention,
+        )
+
+        if reshape_for_ds_kernel:
+            a = a.squeeze(1)
+
+        a = self.sigmoid(self.linear_ada_out(s)) * a
+
+        return a
+
+
+class CrossAttentionPairBias(nn.Module):
+    """Attention layer with pair bias and neighborhood mask.
+    Unlike AttentionPairBias, `z` is provided in sequence-local blocks.
+
+    Implements AF3 Algorithm 24.
+    """
+
+    def __init__(
+        self,
+        c_q: int,
+        c_k: int,
+        c_v: int,
+        c_s: int,
+        c_z: int,
+        c_hidden: int,
+        no_heads: int,
+        n_query: int | None = None,
+        n_key: int | None = None,
+        gating: bool = True,
+        inf=1e9,
+        linear_init_params: ConfigDict | None = lin_init.diffusion_att_pair_bias_init,
+    ):
+        """
+        Args:
+            c_q:
+                Input dimension of query data
+            c_k:
+                Input dimension of key data
+            c_v:
+                Input dimension of value data
+            c_s:
+                Single activation channel dimension
+            c_z:
+                Pair activation channel dimension
+            c_hidden:
+                Per-head hidden dimension
+            no_heads:
+                Number of attention heads
             n_query:
                 Number of queries (block height). If provided, inputs are split into
                 q/k blocks of n_query and n_key prior to attention.
@@ -289,33 +546,20 @@ class CrossAttentionPairBias(nn.Module):
         self.c_z = c_z
         self.inf = inf
 
-        self.use_ada_layer_norm = use_ada_layer_norm
         self.n_query = n_query
         self.n_key = n_key
 
-        if linear_init_params is None:
-            linear_init_params = (
-                lin_init.diffusion_att_pair_bias_init
-                if self.use_ada_layer_norm
-                else lin_init.att_pair_bias_init
-            )
+        self.layer_norm_a_q = AdaLN(
+            c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
+        )
+        self.layer_norm_a_k = AdaLN(
+            c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
+        )
 
-        if self.use_ada_layer_norm:
-            self.layer_norm_a_q = AdaLN(
-                c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
-            )
-            self.layer_norm_a_k = AdaLN(
-                c_a=self.c_q, c_s=self.c_s, linear_init_params=linear_init_params.ada_ln
-            )
+        self.linear_ada_out = Linear(
+            self.c_s, self.c_q, **linear_init_params.linear_ada_out
+        )
 
-            self.linear_ada_out = Linear(
-                self.c_s, self.c_q, **linear_init_params.linear_ada_out
-            )
-        else:
-            self.layer_norm_a_q = LayerNorm(c_in=self.c_q)
-            self.layer_norm_a_k = LayerNorm(c_in=self.c_q)
-
-        self.layer_norm_z = LayerNorm(self.c_z, **linear_init_params.layer_norm_z)
         self.linear_z = Linear(self.c_z, no_heads, **linear_init_params.linear_z)
 
         self.mha = Attention(
@@ -333,42 +577,40 @@ class CrossAttentionPairBias(nn.Module):
     def _prep_block_inputs(
         self,
         a: torch.Tensor,
-        z: torch.Tensor | None,
-        mask: torch.Tensor | None,
+        z: torch.Tensor,
+        mask: torch.Tensor,
     ) -> tuple:
         """
         Args:
             a:
-                [*, N, C_token] Token or atom-level embedding
+                [*, N, C_q] Token or atom-level embedding
             z:
-                [*, N, N, C_z] Pair embedding
+                [*, N_blocks, N_query, N_key, C_z] Blocked pair embedding
             mask:
                 [*, N] Mask for token or atom-level embedding
 
         Returns:
-            List of bias terms. Includes the pair bias and attention mask.
+            a_query:
+                [*, N_blocks, N_query, C_q] Query blocks
+            a_key:
+                [*, N_blocks, N_key, C_q] Key blocks
+            biases:
+                List containing the attention mask with shape
+                [*, N_blocks, 1, N_query, N_key] and projected pair bias with
+                shape [*, N_blocks, no_heads, N_query, N_key]
         """
-        if mask is None:
-            # [*, N]
-            mask = a.new_ones(
-                a.shape[:-1],
-            )
-
         a_query, a_key, mask = convert_single_rep_to_blocks(
             ql=a, n_query=self.n_query, n_key=self.n_key, atom_mask=mask
         )
 
-        # [*, 1, 1, N]
+        # [*, N_blocks, 1, N_query, N_key]
         mask_bias = (self.inf * (mask - 1))[..., None, :, :]
         biases = [mask_bias]
 
-        # [*, N, N, C_z]
-        z = self.layer_norm_z(z)
-
-        # [*, N, N, no_heads]
+        # [*, N_blocks, N_query, N_key, no_heads]
         z = self.linear_z(z)
 
-        # [*, no_heads, N, N]
+        # [*, N_blocks, no_heads, N_query, N_key]
         z = permute_final_dims(z, [2, 0, 1])
 
         biases.append(z)
@@ -379,55 +621,53 @@ class CrossAttentionPairBias(nn.Module):
         self,
         a: torch.Tensor,
         z: torch.Tensor,
-        s: torch.Tensor | None = None,
+        s: torch.Tensor,
         mask: torch.Tensor | None = None,
         use_high_precision_attention: bool = False,
-        use_cueq_triangle_kernels: bool = False,
     ) -> torch.Tensor:
         """
         Args:
             a:
                 [*, N, C_q] Token or atom-level embedding
             z:
-                [*, N, N, C_z] Pair embedding
+                [*, N_blocks, N_query, N_key, C_z] Blocked pair embedding
             s:
-                [*, N, C_s] Single embedding. Used in AdaLN if use_ada_layer_norm is
-                True
+                [*, N, C_s] Single embedding. Used in AdaLN.
             mask:
                 [*, N] Mask for token or atom-level embedding
             use_high_precision_attention:
                 Whether to run attention in high precision
-        Returns
+        Returns:
             [*, N, C_q] attention updated token or atom-level embedding
         """
         batch_dims = a.shape[:-2]
         n_atom, n_dim = a.shape[-2:]
 
+        if mask is None:
+            # [*, N]
+            mask = a.new_ones(
+                a.shape[:-1],
+            )
+
         a_q, a_k, biases = self._prep_block_inputs(a=a, z=z, mask=mask)
 
-        if self.use_ada_layer_norm:
-            s_q, s_k, _ = convert_single_rep_to_blocks(
-                ql=s, n_query=self.n_query, n_key=self.n_key
-            )
-            a_q = self.layer_norm_a_q(a_q, s_q)
-            a_k = self.layer_norm_a_k(a_k, s_k)
-        else:
-            a_q = self.layer_norm_a_q(a_q)
-            a_k = self.layer_norm_a_k(a_k)
+        s_q, s_k, _ = convert_single_rep_to_blocks(
+            ql=s, n_query=self.n_query, n_key=self.n_key, atom_mask=mask
+        )
+        a_q = self.layer_norm_a_q(a_q, s_q)
+        a_k = self.layer_norm_a_k(a_k, s_k)
 
         a = self.mha(
             q_x=a_q,
             kv_x=a_k,
             biases=biases,
             use_high_precision=use_high_precision_attention,
-            use_cueq_triangle_kernels=use_cueq_triangle_kernels,
         )
 
         # Convert back to unpadded and flattened atom representation
         # [*, N_blocks, N_query, c_atom] -> [*, N_atom, c_atom]
         a = a.reshape((*batch_dims, -1, n_dim))[..., :n_atom, :]
 
-        if self.use_ada_layer_norm:
-            a = self.sigmoid(self.linear_ada_out(s)) * a
+        a = self.sigmoid(self.linear_ada_out(s)) * a
 
         return a

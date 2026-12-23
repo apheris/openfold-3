@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,9 +17,11 @@ from typing import Literal
 
 import torch
 
-from openfold3.core.data.resources.residues import STANDARD_PROTEIN_RESIDUES_ORDER
+from openfold3.core.data.resources.residues import (
+    STANDARD_PROTEIN_RESIDUES_ORDER,
+    STANDARD_RESIDUES_WITH_GAP_3,
+)
 from openfold3.core.data.resources.token_atom_constants import (
-    TOKEN_TYPES_WITH_GAP,
     atom_name_to_index_by_restype,
 )
 
@@ -112,6 +114,84 @@ def broadcast_token_feat_to_atoms(
     return atom_feat
 
 
+def _expand_to_batch(tensor: torch.Tensor, batch_dims: torch.Size) -> torch.Tensor:
+    while tensor.ndim - 1 < len(batch_dims):
+        tensor = tensor.unsqueeze(-2)
+    return tensor.expand(*batch_dims, tensor.shape[-1])
+
+
+# ``torch.segment_reduce`` is a partial op: CPU and CUDA only (ROCm reports
+# ``cuda``). MPS has no kernel, so callers fall back to the scatter path.
+_SEGMENT_REDUCE_DEVICES: frozenset[str] = frozenset({"cpu", "cuda"})
+
+
+def segmented_reduce_supported(device: torch.device | str) -> bool:
+    """Whether deterministic segmented aggregation can run on ``device``."""
+    return torch.device(device).type in _SEGMENT_REDUCE_DEVICES
+
+
+def broadcast_token_feat_to_atoms_by_index(
+    token_mask: torch.Tensor,
+    atom_to_token_index: torch.Tensor,
+    atom_mask: torch.Tensor,
+    token_feat: torch.Tensor,
+) -> torch.Tensor:
+    """Gather token features onto atoms via ``atom_to_token_index``.
+
+    Equivalent to ``broadcast_token_feat_to_atoms``, but expressed as a plain
+    ``torch.gather`` through the precomputed index rather than
+    ``repeat_interleave``. The count-based form syncs device->host 3x per call
+    (measured: 2 inside ``repeat_interleave`` with tensor repeats, 1 in the
+    final ``reshape`` using a 0-dim CUDA int32 as a shape dimension) and has a
+    value-dependent output shape, so it cannot be CUDA-graph captured. Both
+    properties matter on the diffusion rollout, where this runs once per step.
+    Masking with ``token_mask`` / ``atom_mask`` keeps the result identical to
+    the count-based broadcast.
+
+    Args:
+        token_mask:
+            [*, N_token] Token mask
+        atom_to_token_index:
+            [*, N_atom] Token index for each atom
+        atom_mask:
+            [*, N_atom] Atom mask
+        token_feat:
+            [*, N_token, c] Token-level features
+    Returns:
+        [*, N_atom, c] Atom-level features
+    """
+    batch_dims = token_feat.shape[:-2]
+    n_token, channels = token_feat.shape[-2:]
+    idx = _expand_to_batch(atom_to_token_index, batch_dims).clamp(0, n_token - 1)
+    idx = idx.long().unsqueeze(-1).expand(*idx.shape, channels)
+    token_mask = _expand_to_batch(token_mask, batch_dims).unsqueeze(-1)
+    atom_mask = _expand_to_batch(atom_mask, batch_dims).unsqueeze(-1)
+    return torch.gather(token_feat * token_mask, -2, idx) * atom_mask
+
+
+def aggregate_atom_feat_to_tokens_segmented(
+    num_atoms_per_token: torch.Tensor,
+    atom_mask: torch.Tensor,
+    atom_feat: torch.Tensor,
+    eps: float = 1e-9,
+) -> torch.Tensor:
+    """Deterministic mean-reduce of packed, token-sorted atoms."""
+    batch_dims = atom_feat.shape[:-2]
+    n_token = num_atoms_per_token.shape[-1]
+    atom_mask = _expand_to_batch(atom_mask, batch_dims)
+    lengths = _expand_to_batch(num_atoms_per_token, batch_dims).long()
+    lengths = torch.cat(
+        [lengths, atom_feat.shape[-2] - lengths.sum(dim=-1, keepdim=True)], dim=-1
+    )
+    token_feat = torch.segment_reduce(
+        atom_feat * atom_mask.unsqueeze(-1), "sum", lengths=lengths, axis=-2
+    )[..., :n_token, :]
+    counts = torch.segment_reduce(
+        atom_mask.to(atom_feat.dtype), "sum", lengths=lengths, axis=-1
+    )[..., :n_token]
+    return token_feat / (counts.unsqueeze(-1) + eps)
+
+
 def aggregate_atom_feat_to_tokens(
     token_mask: torch.Tensor,
     atom_to_token_index: torch.Tensor,
@@ -122,7 +202,7 @@ def aggregate_atom_feat_to_tokens(
     eps: float = 1e-9,
 ):
     """
-    Aggregate atom-level features to token-level features with mean or sum aggregation.
+    Aggregates atom-level features to token-level features with mean or sum aggregation.
 
     Args:
         token_mask:
@@ -203,6 +283,210 @@ def aggregate_atom_feat_to_tokens(
     return token_feat
 
 
+def aggregate_atom_feat_to_tokens_nd(
+    atom_feat: torch.Tensor,
+    atom_dims: list[int],
+    atom_to_token_index_list: list[torch.Tensor],
+    *,
+    token_sizes: list[int] | None = None,
+    atom_masks: list[torch.Tensor | None] | None = None,
+    token_masks: list[torch.Tensor | None] | None = None,
+    aggregate_fn: Literal["sum", "any", "mean"] = "sum",
+    eps: float = 1e-9,
+) -> torch.Tensor:
+    """Aggregates atom-level to token-level features along an arbitrary number of axes.
+
+    Reduces one axis at a time from largest to smallest using
+    aggregate_atom_feat_to_tokens with 'sum' internally.
+
+    Modes:
+        - 'sum' uses 'sum'
+        - 'any' uses (sum > 0)
+        - 'mean' divides the final sum by the product of per-axis atom counts per token
+
+    Shapes:
+        - atom_feat: [*, N_atom_0, *, N_atom_i, *, N_atom_k, *]
+        - atom_to_token_index_list[i]: [N_atom_0, ..., N_atom_i, ...]
+        - atom_masks[i]: [N_atom_0, ..., N_atom_i, ...]
+        - token_masks[i]: [N_token_0, ..., N_token_i, ...]
+        - returns:  [*, N_token_0, *, N_token_i, *, N_atom_k, *]
+
+    Args:
+        atom_feat (torch.Tensor):
+            Atom-level features, with k+1 atom-wise dimensions [*, N_atom_0, *,
+            N_atom_i, *, N_atom_k, *].
+        atom_dims (list[int]):
+            The atom-wise dimensions along which to do the atom -> token pooling.
+        atom_to_token_index_list (list[torch.Tensor]):
+            Atom-wise tensors of token indices, one for each dimension in atom_dims
+            indicating which token each atom belongs to along a specific dimension
+            [N_atom_0, ..., N_atom_i, ...].
+        token_sizes (list[int] | None, optional):
+            Number of tokens alogn each dimension to be reduced. If None, inferred as
+            the max + 1 of the tensor from atom_to_token_index_list for the
+            corresponding dimension.
+        atom_masks (list[torch.Tensor  |  None] | None, optional):
+            Atom-wise masks, one per dimension, for selecting atoms that contribute to
+            the aggregation [N_atom_0, ..., N_atom_i, ...].
+        token_masks (list[torch.Tensor  |  None] | None, optional):
+            Token padding masks, on per dimension [N_token_0, ..., N_token_i, ...].
+        aggregate_fn (Literal['sum', 'any', 'mean'], optional):
+            Mode of the aggregation. Defaults to "sum".
+        eps (float, optional):
+            Constant for numerical stability. Defaults to 1e-9.
+
+    Raises:
+        ValueError:
+            If there is atom_dims <> atom_to_token_index_list mismatch.
+        ValueError:
+            If a mapping (atom_to_token_index_list[i]) or an atom mask (atom_masks[i])
+            cannot be broadcast to the reduction step shape (*Bshape, A).
+        ValueError:
+            If a token mask (token_masks[i]) is provided and its last dimension does not
+            equal the token size R for that axis.
+        ValueError:
+            If the aggregation function is not supported.
+
+    Returns:
+        torch.Tensor:
+            The reduced tensor [*, N_token_0, *, N_token_i, *, N_atom_k, *]. Note that
+            atom-wise dimensions not specified in atom_dims are NOT reduced.
+    """
+    if len(atom_dims) != len(atom_to_token_index_list):
+        raise ValueError(
+            "`atom_dims` and `atom_to_token_index_list` must have equal length."
+        )
+    K = len(atom_dims)
+    if token_sizes is None:
+        token_sizes = [None] * K
+    if atom_masks is None:
+        atom_masks = [None] * K
+    if token_masks is None:
+        token_masks = [None] * K
+
+    # Normalize dims to positive and sort from largest to smallest
+    D = atom_feat.dim()
+    atom_dims_pos = [(d if d >= 0 else D + d) for d in atom_dims]
+    order = sorted(range(K), key=lambda i: atom_dims_pos[i], reverse=True)
+
+    y = atom_feat
+    per_axis_counts = [None] * K
+
+    def _broadcast_to_other_dim_atom_dim(
+        t: torch.Tensor, Bshape: torch.Size, A: int
+    ) -> torch.Tensor:
+        """
+        Broadcasts t to shape (*Bshape, A) by inserting singleton dims before last axis.
+        """
+        # Ensure last is A
+        if t.shape[-1] != A:
+            raise ValueError(f"Last dim mismatch: expected {A}, got {t.shape[-1]}")
+        # Add singleton dims before the last axis until ranks match
+        while t.dim() < (len(Bshape) + 1):
+            t = t.unsqueeze(-2)
+        # Expand across Bshape
+        return t.expand(*Bshape, A)
+
+    for idx in order:
+        # Get the original position of this axis
+        d = atom_dims_pos[idx]
+        # Move to the end so we can reduce along -1
+        perm = [i for i in range(y.dim()) if i != d] + [d]
+        y_perm = y.permute(*perm)
+        bs = y_perm.shape[:-1]
+        n_atom = y_perm.shape[-1]
+
+        # Gather per-axis inputs
+        idx_map = atom_to_token_index_list[idx].to(y.device).long()
+        atom_mask_i = atom_masks[idx]
+        token_mask_i = token_masks[idx]
+        n_token = token_sizes[idx]
+        # Infer from mapping
+        if n_token is None:
+            n_token = int(idx_map.max().item()) + 1
+
+        # Broadcast atom mask to (*bs, n_atom)
+        idx_map_bs_atom = _broadcast_to_other_dim_atom_dim(idx_map, bs, n_atom)
+        if atom_mask_i is None:
+            atom_mask_bs_atom = torch.ones(
+                *bs, n_atom, dtype=torch.bool, device=y.device
+            )
+        else:
+            atom_mask_bs_atom = _broadcast_to_other_dim_atom_dim(
+                atom_mask_i.to(torch.bool), bs, n_atom
+            )
+
+        # Broadcast token mask to (*bs, n_token)
+        if token_mask_i is None:
+            token_mask_bs_token = torch.ones(
+                *bs, n_token, dtype=torch.bool, device=y.device
+            )
+        else:
+            t = token_mask_i.to(torch.bool)
+            if t.shape[-1] != n_token:
+                raise ValueError(
+                    f"token_mask last dim mismatch: expected {n_token}, got "
+                    f"{t.shape[-1]}"
+                )
+            while t.dim() < (len(bs) + 1):
+                t = t.unsqueeze(-2)
+            token_mask_bs_token = t.expand(*bs, n_token)
+
+        # Aggregate along last axis [*, N_atom] -> [*, N_token]
+        y_perm = aggregate_atom_feat_to_tokens(
+            token_mask=token_mask_bs_token,
+            atom_to_token_index=idx_map_bs_atom,
+            atom_mask=atom_mask_bs_atom,
+            atom_feat=y_perm,
+            atom_dim=-1,
+            aggregate_fn="sum",
+            eps=eps,
+        )
+
+        # Counts per token on this axis for mean
+        if aggregate_fn == "mean":
+            counts = torch.zeros(*bs, n_token, device=y.device, dtype=y_perm.dtype)
+            counts = counts.scatter_add_(
+                -1, idx_map_bs_atom, atom_mask_bs_atom.to(y_perm.dtype)
+            )
+            per_axis_counts[idx] = counts  # [..., R]
+
+        # Put reduced axis back to d
+        axes = list(range(y_perm.dim()))
+        axes.pop(-1)
+        axes.insert(d, y_perm.dim() - 1)
+        y = y_perm.permute(*axes)
+
+    # Apply aggregation fn
+    if aggregate_fn == "sum":
+        return y
+    if aggregate_fn == "any":
+        return (y > 0) if y.dtype != torch.bool else y
+    if aggregate_fn == "mean":
+        # Product of per-axis counts (aligned to output) → joint denominator
+        denom = None
+        for i in range(K):
+            counts = per_axis_counts[i]
+            if counts is None:
+                continue
+            # Counts is [..., N_token_i] with shape 'bs' used when reducing axis i
+            c = counts
+            # Align to final y by inserting singleton dims
+            while c.dim() < y.dim():
+                c = c.unsqueeze(-1)
+            axes = list(range(c.dim()))
+            axes.pop(-1)
+            axes.insert(atom_dims_pos[i], c.dim() - 1)
+            # Move last axis to atom_dims_pos[i]
+            c = c.permute(*axes)
+            denom = c if denom is None else denom * c
+        if denom is None:
+            return y
+        return y / (denom.clamp_min(1.0) + eps)
+
+    raise ValueError(f"Invalid aggregate_fn: {aggregate_fn}")
+
+
 def get_atom_to_onehot_token_index(
     token_mask: torch.Tensor, num_atoms_per_token: torch.Tensor
 ):
@@ -266,8 +550,12 @@ def max_atom_per_token_masked_select(
     batch_dims = atom_feat.shape[:-2]
     c_out = atom_feat.shape[-1]
     max_atoms_in_batch = torch.max(torch.sum(max_atom_per_token_mask.int(), dim=-1))
+
+    # Flatten batch dims
+    max_atom_per_token_mask = max_atom_per_token_mask.reshape(
+        -1, max_atom_per_token_mask.shape[-1]
+    )
     atom_feat = atom_feat.view(-1, *atom_feat.shape[-2:])
-    max_atom_per_token_mask = max_atom_per_token_mask.repeat(atom_feat.shape[1], 1)
 
     def select_atoms(l: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """
@@ -288,7 +576,7 @@ def max_atom_per_token_masked_select(
         atom_feat = torch.stack(
             [
                 select_atoms(l, m)
-                for l, m in zip(per_batch_logits, per_batch_mask, strict=False)
+                for l, m in zip(per_batch_logits, per_batch_mask, strict=True)
             ],
             dim=0,
         )
@@ -443,18 +731,18 @@ def get_token_representative_atoms(
     is_standard_dna = batch["is_dna"] * (1 - batch["is_atomized"])
     is_standard_rna = batch["is_rna"] * (1 - batch["is_atomized"])
     is_standard_purine = is_standard_dna * (
-        batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("DA")]
-        + batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("DG")]
+        batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("DA")]
+        + batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("DG")]
     ) + is_standard_rna * (
-        batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("A")]
-        + batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("G")]
+        batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("A")]
+        + batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("G")]
     )
     is_standard_pyrimidine = is_standard_dna * (
-        batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("DC")]
-        + batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("DT")]
+        batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("DC")]
+        + batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("DT")]
     ) + is_standard_rna * (
-        batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("C")]
-        + batch["restype"][..., TOKEN_TYPES_WITH_GAP.index("U")]
+        batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("C")]
+        + batch["restype"][..., STANDARD_RESIDUES_WITH_GAP_3.index("U")]
     )
 
     # Get index of representative atoms
@@ -552,33 +840,42 @@ def get_token_frame_atoms(
         valid_frame_mask:
             [*, N_token] Mask denoting valid frames
     """
-    # Create pairwise atom mask
-    pair_mask = atom_mask[..., None] * atom_mask[..., None, :]
-
-    # Update pairwise atom mask
-    # Restrict to atoms within the same chain
+    # Only each token's start-atom row is used after topk, so compute
+    # [*, N_token, N_atom] distances instead of [*, N_atom, N_atom].
+    start_atom_index = batch["start_atom_index"].long()
     atom_asym_id = broadcast_token_feat_to_atoms(
         token_mask=batch["token_mask"],
         num_atoms_per_token=batch["num_atoms_per_token"],
         token_feat=batch["asym_id"],
     )
-    atom_asym_id_mask = atom_asym_id[..., None] == atom_asym_id[..., None, :]
-    pair_mask = pair_mask * atom_asym_id_mask
+
+    # Create pairwise atom mask
+    # Restrict to atoms within the same chain
+    atom_mask_bool = atom_mask.bool()
+    start_mask = torch.gather(atom_mask_bool, dim=-1, index=start_atom_index)
+    start_asym_id = torch.gather(atom_asym_id, dim=-1, index=start_atom_index)
+    pair_mask = start_mask[..., None] & atom_mask_bool[..., None, :]
+    pair_mask &= start_asym_id[..., None] == atom_asym_id[..., None, :]
 
     # Compute distance matrix
-    # [*, N_atom, N_atom]
-    d = torch.sum(eps + (x[..., None, :] - x[..., None, :, :]) ** 2, dim=-1) ** 0.5
-    d = d * pair_mask + inf * (1 - pair_mask)
-
-    # Find indices of two closest atoms for start atoms
-    # [*, N_token]
-    start_atom_index = batch["start_atom_index"].long()
+    # [*, N_token, N_atom]
     start_atom_index = start_atom_index.expand(
         *x.shape[:-2], start_atom_index.shape[-1]
     )
+    x_start = torch.gather(
+        x, dim=-2, index=start_atom_index[..., None].expand(*start_atom_index.shape, 3)
+    )
+    d = (
+        torch.sum(eps + (x_start[..., None, :] - x[..., None, :, :]) ** 2, dim=-1)
+        ** 0.5
+    )
+    d = torch.where(pair_mask, d, inf)
+
+    # Find indices of two closest atoms for start atoms
+    # [*, N_token]
     _, closest_atom_index = torch.topk(d, k=3, dim=-1, largest=False)
-    a_index = torch.gather(closest_atom_index[..., 1], dim=-1, index=start_atom_index)
-    c_index = torch.gather(closest_atom_index[..., 2], dim=-1, index=start_atom_index)
+    a_index = closest_atom_index[..., 1]
+    c_index = closest_atom_index[..., 2]
 
     # Construct indices of atoms used for frame construction
     # [*, N_token]

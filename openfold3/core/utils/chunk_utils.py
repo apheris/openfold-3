@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,9 +24,6 @@ from openfold3.core.utils.tensor_utils import (
     tensor_tree_map,
     tree_map,
 )
-
-DEFAULT_MAX_CHUNK_SIZE = 512
-CUEQ_MAX_CHUNK_SIZE = 2048
 
 
 def _fetch_dims(tree):
@@ -349,21 +346,19 @@ def chunk_layer(
 
 
 class ChunkSizeTuner:
-    def __init__(self):
-        self.cached_chunk_size = None
-        self.cached_arg_data = None
+    def __init__(self) -> None:
+        # (arg_data, max_chunk_size, chunk_size) entries so alternating shapes
+        # and distinct max caps can reuse prior tunings.
+        self.cached_chunk_sizes: list[tuple[Any, int, int]] = []
 
     @staticmethod
-    def _determine_favorable_chunk_size(fn, args, min_chunk_size, max_chunk_size):
+    def _determine_favorable_chunk_size(fn, args, max_chunk_size):
         logging.info("Tuning chunk size...")
 
-        if min_chunk_size >= max_chunk_size:
-            return min_chunk_size
-
         candidates = [2**l for l in range(int(math.log(max_chunk_size, 2)) + 1)]
-        candidates = [c for c in candidates if c > min_chunk_size]
-        candidates = [min_chunk_size] + candidates
-        candidates[-1] += 4
+        # If someone passed a chunk size that wasn't a power of two, consider it as well
+        if candidates[-1] < max_chunk_size:
+            candidates.append(max_chunk_size)
 
         def test_chunk_size(chunk_size):
             try:
@@ -373,23 +368,29 @@ class ChunkSizeTuner:
             except RuntimeError:
                 return False
 
-        min_viable_chunk_size_index = 0
+        # Binary search for largest viable chunk size (min_chunk_size is assumed
+        # to be viable).
+        lo = 0
+        hi = len(candidates)
         i = len(candidates) - 1
-        while i > min_viable_chunk_size_index:
+        while lo < i < hi:
             viable = test_chunk_size(candidates[i])
-            if not viable:
-                i = (min_viable_chunk_size_index + i) // 2
+            if viable:
+                lo = i
             else:
-                min_viable_chunk_size_index = i
-                i = (i + len(candidates) - 1) // 2
+                hi = i
+            i = (lo + hi) // 2
 
-        return candidates[min_viable_chunk_size_index]
+        return candidates[lo]
 
     def _compare_arg_caches(self, ac1, ac2):
+        # When recursing this tests that tensors have the same rank
+        if len(ac1) != len(ac2):
+            return False
         consistent = True
         for a1, a2 in zip(ac1, ac2, strict=True):
             assert type(a1) is type(a2)
-            if isinstance(a1, (list, tuple)):
+            if isinstance(a1, list | tuple):
                 consistent &= self._compare_arg_caches(a1, a2)
             elif isinstance(a1, dict):
                 a1_items = [v for _, v in sorted(a1.items(), key=lambda x: x[0])]
@@ -404,30 +405,22 @@ class ChunkSizeTuner:
         self,
         representative_fn: Callable,
         args: tuple[Any],
-        min_chunk_size: int,
-        # Heuristically, runtimes for most of the modules in the network
-        # plateau earlier than this on all GPUs I've run the model on.
-        max_chunk_size=DEFAULT_MAX_CHUNK_SIZE,
+        max_chunk_size: int,
     ) -> int:
         def remove_tensors(a):
-            return a.shape if type(a) is torch.Tensor else a
+            return (a.shape, a.dtype.itemsize) if type(a) is torch.Tensor else a
 
         arg_data = tree_map(remove_tensors, args, object)
-        if self.cached_arg_data is not None:
-            # If args have changed shape/value, we need to re-tune
-            assert len(self.cached_arg_data) == len(arg_data)
-            consistent = self._compare_arg_caches(self.cached_arg_data, arg_data)
-        else:
-            # Otherwise, we can reuse the precomputed value
-            consistent = False
+        for cached_arg_data, cached_max, cached_size in self.cached_chunk_sizes:
+            if cached_max == max_chunk_size and self._compare_arg_caches(
+                cached_arg_data, arg_data
+            ):
+                return cached_size
 
-        if not consistent:
-            self.cached_chunk_size = self._determine_favorable_chunk_size(
-                fn=representative_fn,
-                args=args,
-                min_chunk_size=min_chunk_size,
-                max_chunk_size=max_chunk_size,
-            )
-            self.cached_arg_data = arg_data
-
-        return self.cached_chunk_size
+        chunk_size = self._determine_favorable_chunk_size(
+            fn=representative_fn,
+            args=args,
+            max_chunk_size=max_chunk_size,
+        )
+        self.cached_chunk_sizes.append((arg_data, max_chunk_size, chunk_size))
+        return chunk_size

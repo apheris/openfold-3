@@ -1,4 +1,6 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
+# Copyright 2026 Advanced Micro Devices, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,10 +15,14 @@
 # limitations under the License.
 
 import ml_collections as mlc
+import torch
 
 from openfold3.projects.of3_all_atom.config import (
     linear_init_config as lin_init,
 )
+
+# Detect AMD/ROCm hardware. On ROCm, use Triton kernels; on CUDA, use DeepSpeed.
+_is_rocm = torch.version.hip is not None
 
 # Hidden dimensions
 c_s = mlc.FieldReference(384, field_type=int)
@@ -38,7 +44,7 @@ n_key = mlc.FieldReference(128, field_type=int)
 
 # Model components
 train_confidence_only = mlc.FieldReference(False, field_type=bool)
-pae_head_enabled = mlc.FieldReference(False, field_type=bool)
+pae_head_enabled = mlc.FieldReference(True, field_type=bool)
 
 eps = mlc.FieldReference(1e-8, field_type=float)
 inf = mlc.FieldReference(1e9, field_type=float)
@@ -92,8 +98,11 @@ model_config = mlc.ConfigDict(
                     "chunk_size": None,
                     # Use DeepSpeed memory-efficient attention kernel. Mutually
                     # exclusive with use_lma.
-                    "use_deepspeed_evo_attention": True,
+                    "use_deepspeed_evo_attention": False,
                     "use_cueq_triangle_kernels": False,
+                    # Use Triton-based memory-efficient attention kernel. Mutually
+                    # exclusive with use_deepspeed_evo_attention and use_lma.
+                    "use_triton_triangle_kernels": False,
                     # Use Staats & Rabe's low-memory attention algorithm. Mutually
                     # exclusive with use_deepspeed_evo_attention.
                     "use_lma": False,
@@ -104,8 +113,10 @@ model_config = mlc.ConfigDict(
                 },
                 "eval": {
                     "chunk_size": None,
-                    "use_deepspeed_evo_attention": True,
+                    "tune_chunk_size": tune_chunk_size,
+                    "use_deepspeed_evo_attention": False,
                     "use_cueq_triangle_kernels": False,
+                    "use_triton_triangle_kernels": True,
                     "use_lma": False,
                     "msa_module": {
                         "swiglu_chunk_token_cutoff": None,
@@ -115,6 +126,7 @@ model_config = mlc.ConfigDict(
                     "per_sample_atom_cutoff": per_sample_atom_cutoff,
                     "low_mem_validation": low_mem_validation,
                     "offload_inference": {
+                        "template_module": False,
                         "msa_module": False,
                         "confidence_heads": False,
                         "token_cutoff": None,
@@ -128,7 +140,6 @@ model_config = mlc.ConfigDict(
             "clear_cache_between_steps": False,
             "train_confidence_only": train_confidence_only,
             "optimizer": {
-                "use_deepspeed_adam": False,
                 "learning_rate": 1.8e-3,
                 "beta1": 0.9,
                 "beta2": 0.95,
@@ -142,11 +153,20 @@ model_config = mlc.ConfigDict(
                 "decay_factor": 0.95,
             },
             "ema": {"decay": 0.999, "submodules_to_update": None},
-            "gradient_clipping": 10.0,
+            "gradient_clipping": {
+                "per_sample_clipping": True,
+                "clip_val": 10.0,
+            },
+            "manual_optimization": {
+                "accumulate_grad_batches": 1,
+                "log_lr": False,
+            },
             "model_selection_weight_scheme": "initial_training",
             "debug": {
+                "log_grad_norm": False,
                 "log_extra_grad_metrics": False,
                 "profile_grad_logging": False,
+                "log_iteration_time": False,
             },
         },
         "architecture": {
@@ -156,6 +176,7 @@ model_config = mlc.ConfigDict(
                 "c_s": c_s,
                 "c_z": c_z,
                 "num_recycles": 3,
+                "use_confidence_emb_prob": 1.0,
                 "diffusion": {
                     "sigma_data": sigma_data,
                     "no_samples": 48,
@@ -163,6 +184,7 @@ model_config = mlc.ConfigDict(
                     "no_full_rollout_samples": 5,
                     "no_mini_rollout_steps": 20,
                     "no_full_rollout_steps": 200,
+                    "use_conditioning_prob": 1.0,
                 },
             },
             "input_embedder": {
@@ -189,7 +211,6 @@ model_config = mlc.ConfigDict(
                     "n_transition": 2,
                     "n_query": n_query,
                     "n_key": n_key,
-                    "use_ada_layer_norm": True,
                     "blocks_per_ckpt": blocks_per_ckpt,
                     "ckpt_intermediate_steps": ckpt_intermediate_steps,
                     "inf": inf,
@@ -201,18 +222,20 @@ model_config = mlc.ConfigDict(
             "template": {
                 "c_t": c_t,
                 "c_z": c_z,
-                "linear_init_param": lin_init.templ_module_init,
+                "linear_init_params": lin_init.templ_module_init,
                 "template_pair_embedder": {
                     "c_in": c_z,
-                    "c_dgram": 39,
                     "c_aatype": 32,
                     "c_out": c_t,
+                    "distogram": {
+                        "min_bin": 3.25,
+                        "max_bin": 50.75,
+                        "n_bins": 39,
+                    },
                     "linear_init_params": lin_init.templ_pair_feat_emb_init,
                 },
                 "template_pair_stack": {
                     "c_t": c_t,
-                    # DISCREPANCY: c_hidden_tri_att here is given in the supplement
-                    # as 64. In the code, it's 16.
                     "c_hidden_tri_att": 16,
                     "c_hidden_tri_mul": 64,
                     "no_blocks": 2,
@@ -223,9 +246,11 @@ model_config = mlc.ConfigDict(
                     "tri_mul_first": True,
                     "fuse_projection_weights": False,
                     "blocks_per_ckpt": blocks_per_ckpt,
+                    "ckpt_per_template": False,
                     "inf": inf,
                     "linear_init_params": lin_init.pair_block_init,
                     "use_reentrant": False,
+                    "clear_cache_between_blocks": False,
                     "tune_chunk_size": tune_chunk_size,
                 },
             },
@@ -234,8 +259,8 @@ model_config = mlc.ConfigDict(
                     "c_m_feats": 34,
                     "c_m": c_m,
                     "c_s_input": c_s_input,
-                    "subsample_main_msa": True,
-                    "subsample_all_msa": False,
+                    "subsample_main_msa": False,
+                    "subsample_all_msa": True,
                     "min_subsampled_all_msa": 1024,
                     "max_subsampled_all_msa": 1024,
                     "linear_init_params": lin_init.msa_module_emb_init,
@@ -243,7 +268,7 @@ model_config = mlc.ConfigDict(
                 "msa_module": {
                     "c_m": c_m,
                     "c_z": c_z,
-                    "c_hidden_msa_att": 8,  # 8 or 32, possible typo in SI
+                    "c_hidden_msa_att": 8,
                     "c_hidden_opm": 32,
                     "c_hidden_mul": 128,
                     "c_hidden_pair_att": 32,
@@ -291,6 +316,10 @@ model_config = mlc.ConfigDict(
                     "c_token": c_token_diffusion,
                     "sigma_data": sigma_data,
                     "linear_init_params": lin_init.diffusion_module_init,
+                    # Inference-only. The per-block attention bias is 3.00U, so
+                    # it is opt-in; the low-memory path keeps the conditioned
+                    # pair and re-projects it per step.
+                    "cache_pair_bias": False,
                 },
                 "diffusion_conditioning": {
                     "c_s_input": c_s_input,
@@ -300,6 +329,7 @@ model_config = mlc.ConfigDict(
                     "c_fourier_emb": 256,
                     "max_relative_idx": max_relative_idx,
                     "max_relative_chain": max_relative_chain,
+                    "seed_fourier_emb": 42,
                     "linear_init_params": lin_init.diffusion_cond_init,
                     "tune_chunk_size": tune_chunk_size,
                 },
@@ -321,7 +351,6 @@ model_config = mlc.ConfigDict(
                     "n_transition": 2,
                     "n_query": n_query,
                     "n_key": n_key,
-                    "use_ada_layer_norm": True,
                     "blocks_per_ckpt": blocks_per_ckpt,
                     "ckpt_intermediate_steps": ckpt_intermediate_steps,
                     "inf": inf,
@@ -336,7 +365,6 @@ model_config = mlc.ConfigDict(
                     "no_heads": 16,
                     "no_blocks": 24,
                     "n_transition": 2,
-                    "use_ada_layer_norm": True,
                     "n_query": None,
                     "n_key": None,
                     "inf": inf,
@@ -354,7 +382,6 @@ model_config = mlc.ConfigDict(
                     "n_transition": 2,
                     "n_query": n_query,
                     "n_key": n_key,
-                    "use_ada_layer_norm": True,
                     "blocks_per_ckpt": blocks_per_ckpt,
                     "inf": inf,
                     "linear_init_params": lin_init.atom_att_dec_init,
@@ -479,6 +506,7 @@ model_config = mlc.ConfigDict(
                     "ligand_weight": 10.0,
                     "eps": eps,
                     "chunk_size": None,
+                    "use_sparse_loss": False,
                 },
                 "distogram": {
                     "no_bins": 64,
@@ -524,7 +552,7 @@ model_config = mlc.ConfigDict(
                     "ptm_weight": 0.2,
                     "iptm_weight": 0.8,
                     "disorder_weight": 0.5,
-                    "has_clash_weight": -100.0,
+                    "has_clash_weight": 100.0,
                     "disorder_threshold": 0.581,
                 },
                 "chain_pair_iptm": {"enabled": True},

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,17 +14,19 @@
 
 import unittest
 
+import pytest
 import torch
 
-import openfold3.tests.compare_utils as compare_utils
+import openfold3.tests.utils.compare_utils as compare_utils
 from openfold3.core.model.primitives.attention import Attention
 from openfold3.core.model.primitives.initialization import lecun_normal_init_
 from openfold3.tests.config import consts
-from openfold3.tests.data_utils import random_attention_inputs
+from openfold3.tests.utils.data_utils import random_attention_inputs
 
 
 class TestLMA(unittest.TestCase):
-    @compare_utils.skip_unless_cuda_available()
+    @pytest.mark.slow
+    @compare_utils.skip_unless_gpu_available()
     def test_lma_vs_attention(self):
         c_hidden = 32
         no_heads = 4

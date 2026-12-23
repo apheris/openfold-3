@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,11 +16,11 @@
 
 import logging
 from collections.abc import Generator
+from typing import Self
 
 import numpy as np
 from biotite.structure import AtomArray
 from scipy.spatial import KDTree
-from typing_extensions import Self
 
 logger = logging.getLogger(__name__)
 

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -28,8 +28,9 @@ These fields are parsed by the DataModule to create the appropriate Dataset clas
 
 """
 
-from pathlib import Path
-from typing import Any
+import warnings
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from pydantic import (
     BaseModel,
@@ -41,16 +42,27 @@ from pydantic import (
 )
 from pydantic import ConfigDict as PydanticConfigDict
 
-from openfold3.core.config.config_utils import DirectoryPathOrNone, FilePathOrNone
+from openfold3.core.config.config_utils import (
+    DirectoryPathOrNone,
+    FilePathOrNone,
+)
+from openfold3.core.config.pocket_sampling_config import PocketSamplingSettings
 from openfold3.core.data.framework.data_module import DatasetMode, DatasetSpec
 from openfold3.core.data.pipelines.preprocessing.template import (
     TemplatePreprocessorSettings,
 )
 from openfold3.projects.of3_all_atom.config.dataset_config_components import (
+    ChainCroppedCropSettings,
     CropSettings,
+    DistillationLossConfig,
+    InferenceMSASettings,
+    InferenceTemplateSettings,
     LossConfig,
+    MonomerCropSettings,
     MSASettings,
+    SampleWeights,
     TemplateSettings,
+    ValidationCropSettings,
 )
 from openfold3.projects.of3_all_atom.config.inference_query_format import (
     InferenceQuerySet,
@@ -75,35 +87,60 @@ class TrainingDatasetPaths(BaseModel):
     use_roda_monomer_format: bool = False
 
     @model_validator(mode="after")
-    def _validate_paths(self):
-        def _validate_exactly_one_path_exists(
-            group_name: str, path_values: list[Path | None]
-        ):
-            which_paths_exist = [p is not None for p in path_values]
-            if sum(which_paths_exist) != 1:
-                existing_paths = [
-                    p for p, b in zip(path_values, which_paths_exist, strict=True) if b
-                ]
-                raise ValueError(
-                    f"Exactly one path in set of {group_name} should exist."
-                    f"Found {existing_paths} exist."
-                )
+    def _validate_alignment_paths(self):
+        path_values = [
+            self.alignments_directory,
+            self.alignment_db_directory,
+            self.alignment_array_directory,
+        ]
+        existing_paths = [p for p in path_values if p is not None]
+        if len(existing_paths) != 1:
+            raise ValueError(
+                f"Exactly one path in set of alignment paths should exist."
+                f" Found {existing_paths} exist."
+            )
+        return self
 
-        _validate_exactly_one_path_exists(
-            "alignment paths",
-            [
-                self.alignments_directory,
-                self.alignment_db_directory,
-                self.alignment_array_directory,
-            ],
-        )
-        _validate_exactly_one_path_exists(
-            "template_paths",
-            [
-                self.template_structures_directory,
-                self.template_structure_array_directory,
-            ],
-        )
+    @model_validator(mode="after")
+    def _validate_template_paths(self):
+        if (
+            self.template_structures_directory is not None
+            and self.template_structure_array_directory is not None
+        ):
+            raise ValueError(
+                "Only one template path should be provided. "
+                f"Found {self.template_structures_directory} "
+                f"and {self.template_structure_array_directory}."
+            )
+
+        if (
+            self.template_structures_directory is None
+            and self.template_structure_array_directory is None
+        ):
+            warnings.warn(
+                "No template paths provided. "
+                "Templates will not be used for this dataset.",
+                stacklevel=2,
+            )
+
+        if (
+            self.template_structures_directory is not None
+            and self.template_file_format not in ["cif", "pdb"]
+        ):
+            raise ValueError(
+                f"template_file_format must be one of: cif, pdb. "
+                f"Got: {self.template_file_format}"
+            )
+
+        if (
+            self.template_structure_array_directory is not None
+            and self.template_file_format not in ["pkl", "npz"]
+        ):
+            raise ValueError(
+                f"template_file_format must be one of: pkl, npz. "
+                f"Got: {self.template_file_format}"
+            )
+
         return self
 
 
@@ -132,6 +169,7 @@ class DefaultDatasetConfigSection(BaseModel):
     dataset_paths: TrainingDatasetPaths
     msa: MSASettings = MSASettings()
     template: TemplateSettings = TemplateSettings()
+    crop: CropSettings = CropSettings()
     loss: LossConfig = LossConfig()
 
 
@@ -139,11 +177,11 @@ class DatasetConfigRegistry:
     _registry = {}
 
     @classmethod
-    def register(cls, name: str, config: DefaultDatasetConfigSection) -> None:
+    def register(cls, name: str, config: type[DefaultDatasetConfigSection]) -> None:
         cls._registry[name] = config
 
     @classmethod
-    def get(cls, name: str) -> DefaultDatasetConfigSection:
+    def get(cls, name: str) -> type[DefaultDatasetConfigSection]:
         config_class = cls._registry.get(name)
         if not config_class:
             raise ValueError(
@@ -156,11 +194,15 @@ class DatasetConfigRegistry:
 DATASET_CONFIG_REGISTRY = DatasetConfigRegistry()
 
 
-def register_dataset_config(name: str) -> None:
+_ConfigT = TypeVar("_ConfigT", bound=type[DefaultDatasetConfigSection])
+
+
+def register_dataset_config(name: str) -> Callable[[_ConfigT], _ConfigT]:
     """Helper decorator function to label datasets."""
 
-    def _decorator(config_class):
+    def _decorator(config_class: _ConfigT) -> _ConfigT:
         DATASET_CONFIG_REGISTRY.register(name=name, config=config_class)
+        return config_class
 
     return _decorator
 
@@ -170,70 +212,36 @@ def register_dataset_config(name: str) -> None:
 
 @register_dataset_config("WeightedPDBDataset")
 class WeightedPDBConfig(DefaultDatasetConfigSection):
-    crop: CropSettings = CropSettings()
-    sample_weights: dict = {
-        "a_prot": 3.0,
-        "a_nuc": 3.0,
-        "a_ligand": 1.0,
-        "w_chain": 0.5,
-        "w_interface": 1.0,
-    }
+    crop: ChainCroppedCropSettings = ChainCroppedCropSettings()
+    sample_weights: SampleWeights = SampleWeights()
 
 
 @register_dataset_config("ProteinMonomerDataset")
 class ProteinMonomerConfig(DefaultDatasetConfigSection):
     sample_in_order: bool = True
-    crop: CropSettings = CropSettings(
-        crop_weights={
-            "contiguous": 0.25,
-            "spatial": 0.75,
-            "spatial_interface": 0.0,
-        }
-    )
-    loss: LossConfig = LossConfig(
-        loss_weights={
-            "bond": 0.0,
-            "smooth_lddt": 4.0,
-            "mse": 4.0,
-            "distogram": 3e-2,
-            # These losses are zero for the protein_monomer_distillation set
-            "experimentally_resolved": 0.0,
-            "plddt": 0.0,
-            "pae": 0.0,
-            "pde": 0.0,
-        }
-    )
+    crop: MonomerCropSettings = MonomerCropSettings()
+    loss: DistillationLossConfig = DistillationLossConfig()
+
+
+@register_dataset_config("RNAMonomerDataset")
+class RNAMonomerConfig(DefaultDatasetConfigSection):
+    crop: MonomerCropSettings = MonomerCropSettings()
+    loss: DistillationLossConfig = DistillationLossConfig()
 
 
 @register_dataset_config("DisorderedPDBDataset")
 class DisorderedPDBConfig(DefaultDatasetConfigSection):
-    sample_weights: dict = {
-        "a_prot": 3.0,
-        "a_nuc": 3.0,
-        "a_ligand": 1.0,
-        "w_chain": 0.5,
-        "w_interface": 1.0,
-    }
-    crop: CropSettings = CropSettings()
+    crop: ChainCroppedCropSettings = ChainCroppedCropSettings()
+    sample_weights: SampleWeights = SampleWeights()
     disable_non_protein_diffusion_weights: bool = True
-    loss: LossConfig = LossConfig(
-        loss_weights={
-            "bond": 0.0,
-            "smooth_lddt": 4.0,
-            "mse": 4.0,
-            "distogram": 3e-2,
-            # These losses are zero for distillation sets
-            "experimentally_resolved": 0.0,
-            "plddt": 0.0,
-            "pae": 0.0,
-            "pde": 0.0,
-        }
-    )
+    loss: DistillationLossConfig = DistillationLossConfig()
 
 
 @register_dataset_config("ValidationPDBDataset")
 class ValidationPDBConfig(DefaultDatasetConfigSection):
-    template: TemplateSettings = TemplateSettings(take_top_k=True)
+    crop: ValidationCropSettings = ValidationCropSettings()
+    msa: InferenceMSASettings = InferenceMSASettings()
+    template: InferenceTemplateSettings = InferenceTemplateSettings()
 
 
 class TrainingDatasetSpec(DatasetSpec):
@@ -268,11 +276,12 @@ class TrainingDatasetSpec(DatasetSpec):
 
 
 class InferenceDatasetConfigKwargs(BaseModel):
-    """Class to hold msa and template kwargs for inference pipeline"""
+    """Class to hold msa, template, and pocket sampling kwargs for inference pipeline"""
 
     ccd_file_path: FilePathOrNone = None
-    msa: MSASettings = MSASettings()
-    template: TemplateSettings = TemplateSettings(take_top_k=True)
+    msa: InferenceMSASettings = InferenceMSASettings()
+    template: InferenceTemplateSettings = InferenceTemplateSettings()
+    pocket_sampling: PocketSamplingSettings = PocketSamplingSettings()
 
 
 class InferenceJobConfig(BaseModel):
@@ -284,6 +293,9 @@ class InferenceJobConfig(BaseModel):
     msa: MSASettings = MSASettings()
     template: TemplateSettings = TemplateSettings()
     template_preprocessor_settings: TemplatePreprocessorSettings
+    pocket_sampling: PocketSamplingSettings = PocketSamplingSettings()
+    # (query_id, seed) pairs that are not predicted, e.g. already completed seeds
+    skip_datapoints: list[tuple[str, int]] = []
 
 
 class InferenceDatasetSpec(DatasetSpec):

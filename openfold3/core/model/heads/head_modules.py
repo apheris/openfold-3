@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Advanced Micro Devices, Inc.
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -93,13 +94,16 @@ class AuxiliaryHeadsAllAtom(nn.Module):
         batch: dict,
         si_input: torch.Tensor,
         output: dict,
+        use_zij_trunk_embedding: bool,
         chunk_size: int | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         inplace_safe: bool = False,
         offload_inference: bool = False,
         _mask_trans: bool = True,
+        pairformer_dtype: torch.dtype = torch.float32,
     ):
         """
         Args:
@@ -115,6 +119,9 @@ class AuxiliaryHeadsAllAtom(nn.Module):
                         Pair representation output from model trunk
                     "atom_positions_predicted" ([*, N_atom, 3]):
                         Predicted atom positions
+            use_zij_trunk_embedding:
+                Whether to use the zij trunk embedding in the confidence Pairformer
+                embedding.
             chunk_size:
                 Inference-time subbatch size. Associated with PairFormer embedding.
             use_deepspeed_evo_attention:
@@ -123,6 +130,8 @@ class AuxiliaryHeadsAllAtom(nn.Module):
             use_cueq_triangle_kernels:
                 Whether to use cuEq triangle attention kernel.
                 Mutually exclusive with use_lma
+            use_triton_triangle_kernels:
+                Whether to use Triton triangle attention kernel.
             use_lma:
                 Whether to use low-memory attention during inference.
                 Mutually exclusive with use_deepspeed_evo_attention.
@@ -171,7 +180,7 @@ class AuxiliaryHeadsAllAtom(nn.Module):
         pair_mask = token_mask[..., None] * token_mask[..., None, :]
 
         # Get representative atoms
-        repr_x_pred, repr_x_mask = get_token_representative_atoms(
+        repr_x_pred, _ = get_token_representative_atoms(
             batch=batch, x=atom_positions_predicted, atom_mask=batch["atom_mask"]
         )
 
@@ -184,6 +193,9 @@ class AuxiliaryHeadsAllAtom(nn.Module):
         )
         out_device = atom_positions_predicted.device
 
+        if not use_zij_trunk_embedding:
+            zij = zij * 0
+
         # Embed trunk outputs
         # If offload_inference is enabled, si and zij will be returned on the CPU
         si, zij = self.pairformer_embedding(
@@ -191,16 +203,18 @@ class AuxiliaryHeadsAllAtom(nn.Module):
             si=si,
             zij=zij,
             x_pred=repr_x_pred,
-            single_mask=repr_x_mask,
+            single_mask=token_mask,
             pair_mask=pair_mask,
             chunk_size=chunk_size,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             inplace_safe=inplace_safe,
             offload_inference=offload_inference,
             _mask_trans=_mask_trans,
             apply_per_sample=apply_per_sample,
+            pairformer_dtype=pairformer_dtype,
         )
 
         # Get atom mask padded to MAX_ATOMS_PER_TOKEN
@@ -211,6 +225,10 @@ class AuxiliaryHeadsAllAtom(nn.Module):
             num_atoms_per_token=batch["num_atoms_per_token"],
             token_feat=token_mask,
             max_num_atoms_per_token=self.max_atoms_per_token,
+        )
+        # Expand to match sample dimension
+        max_atom_per_token_mask = max_atom_per_token_mask.expand(
+            (*atom_positions_predicted.shape[:-2], -1)
         )
 
         si = si.to(device=out_device)

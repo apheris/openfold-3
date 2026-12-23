@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,10 +17,32 @@
 
 import contextlib
 import datetime
+import getpass
 import logging
 import shutil
 import tempfile
 import time
+from pathlib import Path
+
+
+def _get_of3_tmpdir_path(subdir: str | None = None) -> Path:
+    """Return the OpenFold temporary path without creating it."""
+    base = Path(tempfile.gettempdir()) / f"of3-of-{getpass.getuser()}"
+    return base / subdir if subdir else base
+
+
+def get_of3_tmpdir(subdir: str | None = None) -> Path:
+    """Return a user-namespaced OpenFold3 temporary directory.
+
+    Follows the same convention as pytest (``/tmp/pytest-of-<user>/``):
+    ``<tmpdir>/of3-of-<user>/<subdir>``.  Respects ``$TMPDIR`` and other
+    platform conventions via :func:`tempfile.gettempdir`.
+
+    The returned directory is created on disk if it does not already exist.
+    """
+    path = _get_of3_tmpdir_path(subdir)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 @contextlib.contextmanager

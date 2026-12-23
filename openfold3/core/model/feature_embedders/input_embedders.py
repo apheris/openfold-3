@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,13 +23,16 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from ml_collections import ConfigDict
 
 import openfold3.core.config.default_linear_init_config as lin_init
+from openfold3.core.data.resources.residues import STANDARD_RESIDUES_WITH_GAP_1
 from openfold3.core.model.layers.sequence_local_atom_attention import (
     AtomAttentionEncoder,
 )
-from openfold3.core.model.primitives import Linear, normal_init_
+from openfold3.core.model.primitives import Linear
+from openfold3.core.utils.device_utils import autocast_device_type
 from openfold3.core.utils.relpos import relpos_complex
 from openfold3.core.utils.tensor_utils import add
 
@@ -124,13 +128,16 @@ class InputEmbedderAllAtom(nn.Module):
             z:
                 [*, N_token, N_token, C_z] Pair representation
         """
-        with torch.amp.autocast(device_type="cuda", dtype=torch.float32):
+        with torch.amp.autocast(
+            device_type=autocast_device_type(self), dtype=torch.float32
+        ):
             a, _, _, _ = self.atom_attn_enc(
                 batch=batch,
-                atom_mask=batch["atom_mask"],
                 use_high_precision_attention=use_high_precision_attention,
             )
 
+        # For training with DeepSpeed, convert back to runtime dtype
+        # No-op for DDP
         a = a.to(dtype=self.linear_s.weight.dtype)
 
         # [*, N_token, C_s_input]
@@ -219,6 +226,7 @@ class MSAModuleEmbedder(nn.Module):
             c_s_input, c_m, **linear_init_params.linear_s_input
         )
 
+    # TODO: Move this to the data pipeline
     @staticmethod
     def _subsample_main_msa(
         msa_feat: torch.Tensor,
@@ -487,7 +495,7 @@ class MSAModuleEmbedder(nn.Module):
         Args:
             batch:
                 Input feature dictionary. Features used in this function:
-                    - "msa": [*, N_msa, N_token, 32]
+                    - "msa": [*, N_msa, N_token]
                     - "has_deletion": [*, N_msa, N_token]
                     - "deletion_value": [*, N_msa, N_token]
                     - "msa_mask": [*, N_msa, N_token]
@@ -502,12 +510,18 @@ class MSAModuleEmbedder(nn.Module):
             msa_mask:
                 [*, N_seq, N_token] MSA mask
         """
-        batch_dims = batch["msa"].shape[:-3]
+        batch_dims = batch["msa"].shape[:-2]
+
+        # batch["msa"] is stored as compact uint8 indices, expand to one-hot
+        msa_one_hot = F.one_hot(
+            batch["msa"].long(),
+            num_classes=len(STANDARD_RESIDUES_WITH_GAP_1),
+        ).to(self.linear_m.weight.dtype)
 
         # [*, N_msa, N_token, 34]
         msa_feat = torch.cat(
             [
-                batch["msa"],
+                msa_one_hot,
                 batch["has_deletion"].unsqueeze(-1),
                 batch["deletion_value"].unsqueeze(-1),
             ],
@@ -569,18 +583,23 @@ class FourierEmbedding(nn.Module):
     Implements AF3 Algorithm 22.
     """
 
-    def __init__(self, c: int):
+    def __init__(self, c: int, seed: int = 42):
         """
         Args:
             c:
                 Embedding dimension
+            seed:
+                Random seed for initialization
         """
         super().__init__()
-        w = torch.empty((c, 1))
+        generator = torch.Generator()
+        generator.manual_seed(seed)
+
+        w = torch.empty(c)
         b = torch.empty(c)
 
-        normal_init_(w)
-        normal_init_(b)
+        torch.nn.init.normal_(w, generator=generator)
+        torch.nn.init.uniform_(b, generator=generator)
 
         self.register_buffer("w", w)
         self.register_buffer("b", b)
@@ -593,5 +612,5 @@ class FourierEmbedding(nn.Module):
         Returns:
             [*, c] Embedding
         """
-        x = nn.functional.linear(x, self.w, self.b)
+        x = x * self.w + self.b
         return torch.cos(2 * torch.pi * x)

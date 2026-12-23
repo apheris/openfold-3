@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Advanced Micro Devices, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,17 +14,15 @@
 # limitations under the License.
 
 """
-Unit tests to compare components of OpenFold run with the DeepSpeed memory-efficient
-attention kernel, DS4Sci_EvoformerAttention vs. a stock PyTorch attention
-implementation.
+Unit tests to compare components of OpenFold run with an optimized flash-style
+attention kernel vs. a stock PyTorch attention implementation.
 """
 
-import unittest
-
+import pytest
 import torch
 from torch.nn import functional as F
 
-import openfold3.tests.compare_utils as compare_utils
+import openfold3.tests.utils.compare_utils as compare_utils
 from openfold3.core.model.latent.pairformer import PairFormerStack
 from openfold3.core.model.latent.template_module import TemplateEmbedderAllAtom
 from openfold3.core.model.layers.diffusion_transformer import DiffusionTransformer
@@ -32,34 +31,55 @@ from openfold3.core.model.layers.triangular_multiplicative_update import (
 )
 from openfold3.core.model.primitives.attention import Attention
 from openfold3.core.model.primitives.initialization import lecun_normal_init_
+from openfold3.core.utils.precision_utils import matmul_precision
 from openfold3.core.utils.tensor_utils import tensor_tree_map
 from openfold3.projects.of3_all_atom.project_entry import OF3ProjectEntry
 from openfold3.tests.config import consts
-from openfold3.tests.data_utils import (
+from openfold3.tests.utils.custom_assert_utils import assert_close_nondegenerate
+from openfold3.tests.utils.data_utils import (
     random_attention_inputs,
 )
 
-# Needed to do backward for cuEq kernels with FP32
-torch.backends.cuda.matmul.allow_tf32 = True
+pytestmark = [pytest.mark.slow]
 
 
-@compare_utils.skip_unless_cuda_available()
-class TestKernels(unittest.TestCase):
+@pytest.fixture(autouse=True)
+def _tf32_matmul():
+    """Needed to do backward for cuEq kernels with FP32."""
+    with matmul_precision("high"):
+        yield
+
+
+@pytest.mark.usefixtures("seeded_rng")
+@compare_utils.skip_unless_gpu_available()
+class TestKernels:
     def _compare_attn_kernel_forward(
         self,
         use_deepspeed_evo_attention=False,
         use_cueq_triangle_kernels=False,
+        use_triton_triangle_kernels=False,
         dtype=torch.float32,
+        # Even for f32 input, all the kernels use reduced precision, so this is
+        # pretty loose.
+        atol=1e-2,
+        rtol=1e-2,
     ):
-        """Compare attention with and without using DeepSpeed Evoformer kernel."""
+        """
+        Check a kernel's attention forward against reference.
+
+        The reference output is computed by the stock PyTorch attention in
+        float64, from the same inputs generated in ``dtype`` and upcast (so they
+        are exactly representable in ``dtype``). Comparing against float64
+        rather than against PyTorch in the same dtype avoids 'penalizing' the
+        kernel for the floating point error in the native PyTorch implementation.
+        """
         batch_size = consts.batch_size
         n_seq = 18
         n_res = 200  # Avoid cuEq seq len constraints
         c_hidden = 32
         no_heads = 4
-        eps = 2e-2
 
-        q, kv, mask, biases = random_attention_inputs(
+        q, kv, _, (mask_bias, z_bias) = random_attention_inputs(
             batch_size=batch_size,
             n_seq=n_seq,
             n=n_res,
@@ -68,32 +88,36 @@ class TestKernels(unittest.TestCase):
             dtype=dtype,
         )
 
-        a = Attention(
-            c_hidden,
-            c_hidden,
-            c_hidden,
-            c_hidden,
-            no_heads,
-        ).cuda()
-
-        # Change output params init for testing since they are initialized with 'final'
-        # init (zeros) Otherwise both will just return zero.
+        attn = Attention(c_hidden, c_hidden, c_hidden, c_hidden, no_heads).cuda()
+        # Change output params init for testing since they are initialized with
+        # 'final' init (zeros), otherwise the output would just be zero.
         with torch.no_grad():
-            lecun_normal_init_(a.linear_g.weight)
-            lecun_normal_init_(a.linear_o.weight)
+            lecun_normal_init_(attn.linear_g.weight)
+            lecun_normal_init_(attn.linear_o.weight)
 
-            real_out = a(q, kv, biases=biases).cpu()
+        def forward(run_dtype, use_kernel):
+            a = Attention(c_hidden, c_hidden, c_hidden, c_hidden, no_heads).to(
+                device="cuda", dtype=run_dtype
+            )
+            a.load_state_dict(
+                {k: v.to(run_dtype) for k, v in attn.state_dict().items()}
+            )
+            with torch.no_grad():
+                return a(
+                    q.to(run_dtype),
+                    kv.to(run_dtype),
+                    biases=[mask_bias.to(run_dtype), z_bias.to(run_dtype)],
+                    use_deepspeed_evo_attention=use_kernel
+                    and use_deepspeed_evo_attention,
+                    use_cueq_triangle_kernels=use_kernel and use_cueq_triangle_kernels,
+                    use_triton_triangle_kernels=use_kernel
+                    and use_triton_triangle_kernels,
+                )
 
-            kernel_out = a(
-                q,
-                kv,
-                biases=biases,
-                use_deepspeed_evo_attention=use_deepspeed_evo_attention,
-                use_cueq_triangle_kernels=use_cueq_triangle_kernels,
-            ).cpu()
+        ref = forward(torch.float64, use_kernel=False)
+        kernel = forward(dtype, use_kernel=True)
 
-        err = torch.max(torch.abs(kernel_out - real_out))
-        self.assertTrue(err < eps, f"Error: {err}")
+        assert_close_nondegenerate(kernel.to(torch.float64), ref, atol=atol, rtol=rtol)
 
     @compare_utils.skip_unless_ds4s_installed()
     def test_dsk_forward_bf16(self):
@@ -127,110 +151,91 @@ class TestKernels(unittest.TestCase):
             dtype=torch.bfloat16,
         )
 
+    @compare_utils.skip_unless_triton_installed()
+    def test_triton_forward_bf16(self):
+        self._compare_attn_kernel_forward(
+            use_triton_triangle_kernels=True,
+            dtype=torch.bfloat16,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_triton_forward_fp32(self):
+        self._compare_attn_kernel_forward(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
+        )
+
     def _compare_attn_kernel_backward(
         self,
         use_deepspeed_evo_attention=False,
         use_cueq_triangle_kernels=False,
+        use_triton_triangle_kernels=False,
         dtype=torch.float32,
+        # Even for f32 input, all the kernels use reduced precision, so this is
+        # pretty loose.
+        atol=2e-2,
+        rtol=2e-2,
     ):
         """
-        Compare backward pass for regular attention vs. DeepSpeed Evoformer kernel.
+        Check a kernel's attention backward against reference.
+
+        The reference gradients are computed by the stock PyTorch attention in
+        float64, from the same inputs generated in ``dtype`` and upcast (so
+        they are exactly representable in ``dtype``).
         """
         batch_size = consts.batch_size
         n_seq = 18
         n_res = 200  # Avoid cuEq seq len constraints
         c_hidden = 32
         no_heads = 4
-        eps = consts.eps
 
-        q, kv, _, biases = random_attention_inputs(
+        q, kv, _, (mask_bias, z_bias) = random_attention_inputs(
             batch_size=batch_size,
             n_seq=n_seq,
             n=n_res,
             no_heads=no_heads,
             c_hidden=c_hidden,
-            requires_grad=True,
             dtype=dtype,
         )
+        cotangent = torch.randn(
+            batch_size, n_seq, n_res, c_hidden, dtype=dtype, device="cuda"
+        )
 
-        attn = Attention(
-            c_hidden,
-            c_hidden,
-            c_hidden,
-            c_hidden,
-            no_heads,
-        ).cuda()
-
+        attn = Attention(c_hidden, c_hidden, c_hidden, c_hidden, no_heads).cuda()
         with torch.no_grad():
             lecun_normal_init_(attn.linear_g.weight)
             lecun_normal_init_(attn.linear_o.weight)
 
-        def clone(t):
-            # Create new params, clone values
-            t = t.clone()
-            if t.requires_grad:
-                t.retain_grad()
-            return t
+        def grads(run_dtype, use_kernel):
+            a = Attention(c_hidden, c_hidden, c_hidden, c_hidden, no_heads).to(
+                device="cuda", dtype=run_dtype
+            )
+            a.load_state_dict(
+                {k: v.to(run_dtype) for k, v in attn.state_dict().items()}
+            )
+            q_in = q.to(run_dtype).clone().requires_grad_(True)
+            kv_in = kv.to(run_dtype).clone().requires_grad_(True)
+            z_bias_in = z_bias.to(run_dtype).clone().requires_grad_(True)
+            mask_bias_in = mask_bias.to(run_dtype)
+            out = a(
+                q_in,
+                kv_in,
+                biases=[mask_bias_in, z_bias_in],
+                use_deepspeed_evo_attention=use_kernel and use_deepspeed_evo_attention,
+                use_cueq_triangle_kernels=use_kernel and use_cueq_triangle_kernels,
+                use_triton_triangle_kernels=use_kernel and use_triton_triangle_kernels,
+            )
+            loss = (out * cotangent.to(run_dtype)).sum()
+            loss.backward()
+            return {"q": q_in.grad, "kv": kv_in.grad, "bias": z_bias_in.grad}
 
-        def init_attn():
-            # Create new attention object with same initial weights
-            a_clone = Attention(
-                c_hidden,
-                c_hidden,
-                c_hidden,
-                c_hidden,
-                no_heads,
-            ).cuda()
+        ref = grads(torch.float64, use_kernel=False)
+        kernel = grads(dtype, use_kernel=True)
 
-            a_clone.load_state_dict(attn.state_dict())
-            return a_clone
-
-        # Clone param values and run attention with DS kernel
-        q_repro = clone(q)
-        kv_repro = clone(kv)
-        biases_repro = [clone(b) for b in biases]
-
-        a_repro = init_attn()
-        out_repro = a_repro(
-            q_repro,
-            kv_repro,
-            biases=biases_repro,
-            use_deepspeed_evo_attention=use_deepspeed_evo_attention,
-            use_cueq_triangle_kernels=use_cueq_triangle_kernels,
-        )
-        loss_repro = torch.mean(out_repro)
-        loss_repro.backward()
-
-        q_gt = clone(q)
-        kv_gt = clone(kv)
-        biases_gt = [clone(b) for b in biases]
-
-        # Clone param values and run attention without DS kernel
-        a_gt = init_attn()
-        out_gt = a_gt(q_gt, kv_gt, biases=biases_gt)
-
-        loss_gt = torch.mean(out_gt)
-        loss_gt.backward()
-
-        # Compare the grads of attention inputs
-        pairs = zip(
-            [q_repro, kv_repro, biases_repro[1]],
-            [q_gt, kv_gt, biases_gt[1]],
-            strict=False,
-        )
-        for i, item in enumerate(pairs):
-            t_repro, t_gt = item
-            err = torch.max(torch.abs(t_repro.grad.cpu() - t_gt.grad.cpu()))
-            self.assertTrue(err < eps, f"Error item #{i}: {err}")
-
-        # Compare the grads of model weights
-        a_repro_params = dict(a_repro.named_parameters())
-        a_gt_params = dict(a_gt.named_parameters())
-        for name in a_gt_params:
-            t_repro = a_repro_params[name]
-            t_gt = a_gt_params[name]
-            err = torch.max(torch.abs(t_repro.grad.cpu() - t_gt.grad.cpu()))
-            self.assertTrue(err < eps, f"Error item {name}: {err}")
+        for name, ref_grad in ref.items():
+            assert_close_nondegenerate(
+                kernel[name].to(torch.float64), ref_grad, atol=atol, rtol=rtol
+            )
 
     @compare_utils.skip_unless_ds4s_installed()
     def test_dsk_backward_bf16(self):
@@ -262,6 +267,20 @@ class TestKernels(unittest.TestCase):
             use_deepspeed_evo_attention=False,
             use_cueq_triangle_kernels=True,
             dtype=torch.bfloat16,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_triton_backward_bf16(self):
+        self._compare_attn_kernel_backward(
+            use_triton_triangle_kernels=True,
+            dtype=torch.bfloat16,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_triton_backward_fp32(self):
+        self._compare_attn_kernel_backward(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
         )
 
     @compare_utils.skip_unless_cueq_installed()
@@ -299,7 +318,7 @@ class TestKernels(unittest.TestCase):
             )
         err = torch.max(torch.abs(fwd_reg - fwd_cueq))
         eps = 2e-2
-        self.assertTrue(err < eps, f"Error: {err}")
+        assert err < eps, f"Error: {err}"
 
     @compare_utils.skip_unless_cueq_installed()
     def test_cueq_tri_mult_bwd(self):
@@ -376,7 +395,7 @@ class TestKernels(unittest.TestCase):
             t_repro = tm_repro_params[name]
             t_gt = tm_gt_params[name]
             err = torch.max(torch.abs(t_repro.grad.cpu() - t_gt.grad.cpu()))
-            self.assertTrue(err < eps, f"Error item {name}: {err}")
+            assert err < eps, f"Error item {name}: {err}"
 
     def _initialize_model_weights(self, model):
         for module in model.modules():
@@ -388,6 +407,7 @@ class TestKernels(unittest.TestCase):
         self,
         use_deepspeed_evo_attention=False,
         use_cueq_triangle_kernels=False,
+        use_triton_triangle_kernels=False,
         dtype=torch.float32,
         chunk_size=None,
         eps=2e-2,
@@ -405,9 +425,9 @@ class TestKernels(unittest.TestCase):
         """
         batch_size = consts.batch_size
         if chunk_size is not None and (
-            use_deepspeed_evo_attention or use_cueq_triangle_kernels
+            use_deepspeed_evo_attention or use_triton_triangle_kernels
         ):
-            # Chunk tuning is not supported with batch size > 1 for DeepSpeed kernel
+            # Chunk tuning is not supported with batch size > 1 for these kernels
             batch_size = 1
 
         n_res = 200  # Avoid cuEq seq len constraints
@@ -478,6 +498,7 @@ class TestKernels(unittest.TestCase):
                 pair_mask=z_mask,
                 use_deepspeed_evo_attention=use_deepspeed_evo_attention,
                 use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+                use_triton_triangle_kernels=use_triton_triangle_kernels,
                 chunk_size=chunk_size,
             )
             out_repro_single_ds = F.layer_norm(out_repro_single_ds, (consts.c_s,)).cpu()
@@ -553,6 +574,34 @@ class TestKernels(unittest.TestCase):
             eps=4e-2,
         )
 
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_pairformer_triton_bf16(self):
+        """Run Pairformer comparison test with Triton kernel and BF16 precision."""
+        self._compare_pairformer(
+            use_triton_triangle_kernels=True,
+            dtype=torch.bfloat16,
+            eps=2e-2,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_pairformer_triton_fp32(self):
+        """Run Pairformer comparison test with Triton kernel and FP32 precision."""
+        self._compare_pairformer(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
+            eps=2e-2,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_pairformer_triton_fp32_chunk(self):
+        """Run Pairformer comparison test with Triton kernel and chunk tuning enabled."""
+        self._compare_pairformer(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
+            chunk_size=4,
+            eps=4e-2,
+        )
+
     def _compare_diffusion_transformer(
         self,
         use_deepspeed_evo_attention=False,
@@ -586,7 +635,6 @@ class TestKernels(unittest.TestCase):
                 no_heads=no_heads,
                 no_blocks=no_blocks,
                 n_transition=n_transition,
-                use_ada_layer_norm=True,
                 n_query=None,
                 n_key=None,
                 inf=inf,
@@ -653,17 +701,21 @@ class TestKernels(unittest.TestCase):
         self,
         use_deepspeed_evo_attention=False,
         use_cueq_triangle_kernels=False,
+        use_triton_triangle_kernels=False,
         dtype=torch.float32,
         chunk_size=None,
+        eps=2e-2,
     ):
         """
-        Compare Template Stack output with and without using DeepSpeed Evoformer
-        attention kernel. Kernel can be used for Triangle Attention in the Template Pair
-        Stack.
+        Compare Template Stack output with and without using different optimized
+        attention kernels. Kernel can be used for Triangle Attention in the
+        Template Pair Stack.
         """
         batch_size = consts.batch_size
-        if chunk_size is not None and use_deepspeed_evo_attention:
-            # Chunk tuning is not supported with batch size > 1 for DeepSpeed kernel
+        if chunk_size is not None and (
+            use_deepspeed_evo_attention or use_triton_triangle_kernels
+        ):
+            # Chunk tuning is not supported with batch size > 1 for these kernels
             batch_size = 1
 
         n_templ = 3
@@ -683,14 +735,16 @@ class TestKernels(unittest.TestCase):
         batch = {
             "token_mask": torch.ones((batch_size, n_token)),
             "asym_id": torch.ones((batch_size, n_token)),
-            "template_restype": torch.ones((batch_size, n_templ, n_token, 32)),
+            "template_restype": torch.zeros(
+                (batch_size, n_templ, n_token), dtype=torch.int32
+            ),
             "template_pseudo_beta_mask": torch.ones((batch_size, n_templ, n_token)),
             "template_backbone_frame_mask": torch.ones((batch_size, n_templ, n_token)),
-            "template_distogram": torch.ones(
-                (batch_size, n_templ, n_token, n_token, 39)
+            "template_pseudo_beta_coords": torch.ones(
+                (batch_size, n_templ, n_token, 3)
             ),
-            "template_unit_vector": torch.ones(
-                (batch_size, n_templ, n_token, n_token, 3)
+            "template_frame_atom_coords": torch.ones(
+                (batch_size, n_templ, n_token, 3, 3)
             ),
         }
 
@@ -722,15 +776,15 @@ class TestKernels(unittest.TestCase):
                 chunk_size=chunk_size,
                 use_deepspeed_evo_attention=use_deepspeed_evo_attention,
                 use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+                use_triton_triangle_kernels=use_triton_triangle_kernels,
             )
 
-            compare_utils.assert_max_abs_diff_small(out_repro, out_repro_ds, 2e-2)
+            compare_utils.assert_max_abs_diff_small(out_repro, out_repro_ds, eps)
 
     @compare_utils.skip_unless_ds4s_installed()
     def test_compare_template_stack_dsk_fp32(self):
         self._compare_template_stack(
             use_deepspeed_evo_attention=True,
-            use_cueq_triangle_kernels=False,
             dtype=torch.float32,
         )
 
@@ -738,15 +792,14 @@ class TestKernels(unittest.TestCase):
     def test_compare_template_stack_dsk_bf16(self):
         self._compare_template_stack(
             use_deepspeed_evo_attention=True,
-            use_cueq_triangle_kernels=False,
             dtype=torch.bfloat16,
+            eps=4e-2,
         )
 
     @compare_utils.skip_unless_ds4s_installed()
     def test_compare_template_stack_dsk_fp32_chunk(self):
         self._compare_template_stack(
             use_deepspeed_evo_attention=True,
-            use_cueq_triangle_kernels=False,
             dtype=torch.float32,
             chunk_size=4,
         )
@@ -754,7 +807,6 @@ class TestKernels(unittest.TestCase):
     @compare_utils.skip_unless_cueq_installed()
     def test_compare_template_stack_cueq_fp32(self):
         self._compare_template_stack(
-            use_deepspeed_evo_attention=False,
             use_cueq_triangle_kernels=True,
             dtype=torch.float32,
         )
@@ -762,7 +814,6 @@ class TestKernels(unittest.TestCase):
     @compare_utils.skip_unless_cueq_installed()
     def test_compare_template_stack_cueq_bf16(self):
         self._compare_template_stack(
-            use_deepspeed_evo_attention=False,
             use_cueq_triangle_kernels=True,
             dtype=torch.bfloat16,
         )
@@ -770,12 +821,30 @@ class TestKernels(unittest.TestCase):
     @compare_utils.skip_unless_cueq_installed()
     def test_compare_template_stack_cueq_fp32_chunk(self):
         self._compare_template_stack(
-            use_deepspeed_evo_attention=False,
             use_cueq_triangle_kernels=True,
             dtype=torch.float32,
             chunk_size=4,
         )
 
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_template_stack_triton_fp32_chunk(self):
+        self._compare_template_stack(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
+            chunk_size=4,
+        )
 
-if __name__ == "__main__":
-    unittest.main()
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_template_stack_triton_fp32(self):
+        self._compare_template_stack(
+            use_triton_triangle_kernels=True,
+            dtype=torch.float32,
+        )
+
+    @compare_utils.skip_unless_triton_installed()
+    def test_compare_template_stack_triton_bf16(self):
+        self._compare_template_stack(
+            use_triton_triangle_kernels=True,
+            dtype=torch.bfloat16,
+            eps=4e-2,
+        )

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,8 +15,10 @@
 """All operations for processing and manipulating metadata and training caches."""
 
 import functools
+import itertools
 import logging
 import random
+import string
 from collections import defaultdict
 from collections.abc import Container
 from concurrent.futures import ThreadPoolExecutor
@@ -26,13 +28,13 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple
 
-import requests
 from tqdm import tqdm
 
 from openfold3.core.data.io.dataset_cache import read_datacache
 from openfold3.core.data.io.sequence.fasta import (
+    SeqMoltype,
     consolidate_preprocessed_fastas,
-    get_chain_id_to_seq_from_fasta,
+    parse_representatives_fasta,
 )
 from openfold3.core.data.primitives.caches.format import (
     ChainData,
@@ -58,7 +60,8 @@ from openfold3.core.data.resources.lists import (
     IONS,
     LIGAND_EXCLUSION_LIST,
 )
-from openfold3.core.data.resources.residues import MoleculeType
+from openfold3.core.data.resources.residues import STANDARD_RNA_RESIDUES, MoleculeType
+from openfold3.core.data.tools.rscb import get_model_ranking_fit
 
 logger = logging.getLogger(__name__)
 
@@ -211,18 +214,21 @@ def filter_by_resolution(
         The filtered cache.
     """
     if ignore_nmr:
-        nmr_methods = ("SOLID-STATE NMR", "SOLUTION NMR")
+        nmr_methods = {"SOLID-STATE NMR", "SOLUTION NMR"}
         structure_cache = {
             pdb_id: metadata
             for pdb_id, metadata in structure_cache.items()
-            if metadata.resolution <= max_resolution
+            if (
+                metadata.resolution is not None
+                and metadata.resolution <= max_resolution
+            )
             or metadata.experimental_method in nmr_methods
         }
     else:
         structure_cache = {
             pdb_id: metadata
             for pdb_id, metadata in structure_cache.items()
-            if metadata.resolution <= max_resolution
+            if metadata.resolution is not None and metadata.resolution <= max_resolution
         }
 
     return structure_cache
@@ -356,6 +362,7 @@ def build_provisional_clustered_dataset_cache(
             fallback_conformer_pdb_id=ref_mol_data.fallback_conformer_pdb_id,
             canonical_smiles=ref_mol_data.canonical_smiles,
             set_fallback_to_nan=False,
+            fallback_conformer_source=ref_mol_data.fallback_conformer_source,
         )
 
     new_dataset_cache = ClusteredDatasetCache(
@@ -445,6 +452,7 @@ def build_provisional_clustered_val_dataset_cache(
             canonical_smiles=ref_mol_data.canonical_smiles,
             residue_count=ref_mol_data.residue_count,
             set_fallback_to_nan=False,
+            fallback_conformer_source=ref_mol_data.fallback_conformer_source,
         )
 
     new_dataset_cache = ValidationDatasetCache(
@@ -456,66 +464,143 @@ def build_provisional_clustered_val_dataset_cache(
 
 
 def map_chains_to_representatives(
-    query_seq_dict: dict[str, str], repr_seq_dict: dict[str, str]
-) -> dict[str, str]:
+    query_chain_entries: dict[str, SeqMoltype],
+    repr_entries: dict[str, SeqMoltype],
+    rna_convert_x_to_n: bool = True,
+    rna_fuzzy_match: bool = True,
+) -> tuple[dict[str, str | None], dict[str, dict[str, str]]]:
     """Maps chains to their representative chains.
 
-    This takes in a dictionary of query IDs and sequences and a similar dictionary of
-    representative IDs and sequences and maps the query chains to a representative with
-    the same sequence. This information is necessary for the training cache as MSA
-    databases are usually deduplicated.
+    This takes in a dictionary of query IDs and (sequence, moltype) pairs and a similar
+    dictionary of representative IDs and (sequence, moltype) pairs, and maps the query
+    chains to a representative with the same sequence and moltype. This information is
+    necessary for the training cache as MSA databases are usually deduplicated.
+
+    Matching is done in up to two passes:
+
+    1. Exact match (after optional X→N normalization for RNA sequences).
+    2. Fuzzy match for remaining unmatched RNA sequences: all noncanonical
+       residues (anything not in {A, G, C, U, N}) in the query are replaced
+       with N before a second lookup against the representative sequences.
 
     Args:
-        query_seq_dict:
-            Dictionary mapping chain IDs to sequences.
-        repr_seq_dict:
-            Dictionary mapping chain IDs to sequences.
+        query_chain_entries:
+            Dictionary mapping chain IDs to SeqMoltype entries.
+        repr_entries:
+            Dictionary mapping representative IDs to SeqMoltype entries.
+        rna_convert_x_to_n:
+            If True, replace ``X`` with ``N`` in RNA sequences of both query and
+            representative entries before matching. This handles the common case
+            where unknown residues are encoded as ``X`` in one source and ``N``
+            in another. Default is True.
+        rna_fuzzy_match:
+            If True, perform a second matching pass for unmatched RNA query
+            chains where all noncanonical residues are converted to ``N``. This
+            handles cases where modified RNA residues (e.g. in tRNA) are
+            represented differently in query vs. representative sequences.
+            Default is True.
 
     Returns:
-        Dictionary mapping query chain IDs to representative chain IDs.
+        A tuple of:
+        - Dictionary mapping query chain IDs to representative chain IDs.
+          Unmatched chains map to ``None``.
+        - Dictionary of fuzzy match details keyed by query chain ID, where each
+          entry contains ``original_query_sequence``, ``molecule_type``,
+          ``fuzzy_query_sequence``, ``repr_id``, and ``repr_sequence``.
     """
+    # Save originals before normalization (for fuzzy match logging)
+    original_query_entries = query_chain_entries
 
-    # Convert to seq -> chain mapping for easier lookup
-    repr_seq_to_chain = {seq: chain for chain, seq in repr_seq_dict.items()}
+    # Normalize X→N in RNA sequences for both query and repr entries
+    if rna_convert_x_to_n:
+        query_chain_entries = {
+            key: SeqMoltype(entry.sequence.replace("X", "N"), entry.moltype)
+            if entry.moltype == "rna"
+            else entry
+            for key, entry in query_chain_entries.items()
+        }
+        repr_entries = {
+            key: SeqMoltype(entry.sequence.replace("X", "N"), entry.moltype)
+            if entry.moltype == "rna"
+            else entry
+            for key, entry in repr_entries.items()
+        }
 
-    query_to_repr = {}
+    repr_lookup = {entry: rep_id for rep_id, entry in repr_entries.items()}
 
-    # Map each query chain to its representative
-    for query_chain, query_seq in query_seq_dict.items():
-        repr_chain = repr_seq_to_chain.get(query_seq)
+    # Pass 1: Direct matches
+    query_to_repr = {
+        chain: repr_lookup.get(entry) for chain, entry in query_chain_entries.items()
+    }
 
-        query_to_repr[query_chain] = repr_chain
+    # Pass 2: Fuzzy matching — convert all noncanonical RNA residues to N
+    fuzzy_match_info: dict[str, dict[str, str]] = {}
+    if rna_fuzzy_match:
+        non_canonical_chars = set(string.ascii_uppercase) - set(STANDARD_RNA_RESIDUES)
+        conversion_table = str.maketrans(
+            {char: "N" for char in non_canonical_chars},
+        )
 
-    return query_to_repr
+        for query_id, entry in query_chain_entries.items():
+            if entry.moltype == "rna" and query_to_repr[query_id] is None:
+                fuzzy_seq = entry.sequence.translate(conversion_table)
+                repr_id = repr_lookup.get(SeqMoltype(fuzzy_seq, entry.moltype))
+                if repr_id is not None:
+                    query_to_repr[query_id] = repr_id
+                    fuzzy_match_info[query_id] = {
+                        "original_query_sequence": original_query_entries[
+                            query_id
+                        ].sequence,
+                        "molecule_type": entry.moltype,
+                        "fuzzy_query_sequence": fuzzy_seq,
+                        "repr_id": repr_id,
+                        "repr_sequence": repr_entries[repr_id].sequence,
+                    }
+
+    return query_to_repr, fuzzy_match_info
 
 
 def add_chain_representatives(
     structure_cache: ClusteredDatasetStructureDataCache,
     query_chain_to_seq: dict[str, str],
-    repr_chain_to_seq: dict[str, str],
-) -> None:
+    repr_entries: dict[str, SeqMoltype],
+) -> dict[str, dict[str, str]]:
     """Add alignment representatives to the structure metadata cache.
 
     Will find the representative chain for each query chain and add it to the cache
     in-place under a new "alignment_representative_id" key for each chain.
 
     Args:
-        cache:
+        structure_cache:
             The structure metadata cache to update.
         query_chain_to_seq:
-            Dictionary mapping query chain IDs to sequences.
-        repr_chain_to_seq:
-            Dictionary mapping representative chain IDs to sequences.
+            Dictionary mapping query chain IDs (``{pdb_id}_{chain_id}``) to sequences.
+        repr_entries:
+            Dictionary mapping representative IDs to SeqMoltype entries, as
+            returned by ``parse_representatives_fasta``.
+
+    Returns:
+        Dictionary of fuzzy match details keyed by query chain ID (see
+        :func:`map_chains_to_representatives`).
     """
-    query_chains_to_repr_chains = map_chains_to_representatives(
-        query_chain_to_seq, repr_chain_to_seq
+    query_chain_entries: dict[str, SeqMoltype] = {}
+    for pdb_id, metadata in structure_cache.items():
+        for chain_id, chain_metadata in metadata.chains.items():
+            key = f"{pdb_id}_{chain_id}"
+            if key in query_chain_to_seq:
+                moltype = chain_metadata.molecule_type.name.lower()
+                query_chain_entries[key] = SeqMoltype(query_chain_to_seq[key], moltype)
+
+    query_chains_to_repr_chains, fuzzy_match_info = map_chains_to_representatives(
+        query_chain_entries, repr_entries, rna_convert_x_to_n=True, rna_fuzzy_match=True
     )
 
     for pdb_id, metadata in structure_cache.items():
         for chain_id, chain_metadata in metadata.chains.items():
             repr_id = query_chains_to_repr_chains.get(f"{pdb_id}_{chain_id}")
-
             chain_metadata.alignment_representative_id = repr_id
+
+    return fuzzy_match_info
 
 
 def filter_no_alignment_representative(
@@ -583,8 +668,12 @@ def add_and_filter_alignment_representatives(
     alignment_representatives_fasta: Path,
     return_no_repr=False,
 ) -> (
-    ClusteredDatasetStructureDataCache
-    | tuple[ClusteredDatasetStructureDataCache, dict[str, ClusteredDatasetChainData]]
+    tuple[ClusteredDatasetStructureDataCache, dict[str, dict[str, str]]]
+    | tuple[
+        ClusteredDatasetStructureDataCache,
+        dict[str, dict[str, ClusteredDatasetChainData]],
+        dict[str, dict[str, str]],
+    ]
 ):
     """Adds alignment representatives to cache and filters out entries without any.
 
@@ -593,33 +682,35 @@ def add_and_filter_alignment_representatives(
     without alignment representatives are removed from the cache.
 
     Args:
-        cache:
+        structure_cache:
             The structure metadata cache to update.
-        alignment_representatives_fasta:
-            Path to the FASTA file containing alignment representatives.
         query_chain_to_seq:
             Dictionary mapping query chain IDs to sequences.
+        alignment_representatives_fasta:
+            Path to the FASTA file containing alignment representatives.
         return_no_repr:
             If True, also return a dictionary of unmatched entries, formatted as:
-            pdb_id: chain_metadata
-
+            ``{pdb_id: {chain_id: chain_metadata}}``.
             Default is False.
 
     Returns:
-        The filtered cache, or the filtered cache and the unmatched entries if
-        return_no_repr is True.
+        A tuple of ``(filtered_cache, fuzzy_match_info)`` or, if
+        *return_no_repr* is True,
+        ``(filtered_cache, unmatched_entries, fuzzy_match_info)``.
     """
-    repr_chain_to_seq = get_chain_id_to_seq_from_fasta(alignment_representatives_fasta)
-    add_chain_representatives(structure_cache, query_chain_to_seq, repr_chain_to_seq)
+    repr_entries = parse_representatives_fasta(alignment_representatives_fasta)
+    fuzzy_match_info = add_chain_representatives(
+        structure_cache, query_chain_to_seq, repr_entries
+    )
 
     if return_no_repr:
         structure_cache, unmatched_entries = filter_no_alignment_representative(
             structure_cache, return_no_repr=True
         )
-        return structure_cache, unmatched_entries
+        return structure_cache, unmatched_entries, fuzzy_match_info
     else:
         structure_cache = filter_no_alignment_representative(structure_cache)
-        return structure_cache
+        return structure_cache, fuzzy_match_info
 
 
 def get_all_cache_chains(
@@ -806,7 +897,7 @@ def get_mol_id_to_smiles(
 
 
 def set_nan_fallback_conformer_flag(
-    pdb_id_to_release_date: dict[str, date | str],
+    pdb_id_to_release_date: dict[str, date | None],
     reference_mol_cache: DatasetReferenceMoleculeCache,
     max_model_pdb_release_date: date | str,
 ) -> None:
@@ -814,16 +905,17 @@ def set_nan_fallback_conformer_flag(
 
     Based on AF3 SI 2.8, fallback conformers derived from PDB coordinates cannot be used
     if the corresponding PDB model was released after the training cutoff. This function
-    introduces a new key "set_fallback_to_nan" in the reference molecule cache, which is
-    set to True for these cases and will be read in the model dataloading pipeline.
+    sets "set_fallback_to_nan" in the reference molecule cache to True for these cases,
+    which will be read in the model dataloading pipeline.
 
     Args:
-        structure_cache:
-            The structure metadata cache.
+        pdb_id_to_release_date:
+            Mapping of PDB IDs to their release dates. Should be built from the full
+            preprocessing metadata cache (before any filtering).
         reference_mol_cache:
             The reference molecule metadata cache.
-        max_pdb_date:
-            The maximum PDB release date for structures in the training set. PDB IDs
+        max_model_pdb_release_date:
+            The maximum PDB release date for CCD model conformer sources. PDB IDs
             released after this date will have their fallback conformer set to NaN.
 
     """
@@ -833,17 +925,39 @@ def set_nan_fallback_conformer_flag(
         ).date()
 
     for ref_mol_id, metadata in reference_mol_cache.items():
-        # Check if the fallback conformer should be NaN
+        # Only CCD model conformers carry PDB leakage risk — all other sources
+        # (rdkit, ccd-ideal, all-nan) are safe regardless of release dates
+        if metadata.fallback_conformer_source != "ccd-model":
+            metadata.set_fallback_to_nan = False
+            continue
+
         model_pdb_id = metadata.fallback_conformer_pdb_id
 
+        if model_pdb_id is not None:
+            model_pdb_id = model_pdb_id.lower()
+
         if model_pdb_id is None:
-            continue
+            # Conservatively force NaN if PDB-ID of deposited coords unknown
+            logger.warning(
+                f"CCD model conformer for molecule {ref_mol_id} has no associated "
+                "PDB ID, forcing NaN fallback conformer."
+            )
+            metadata.set_fallback_to_nan = True
 
         elif model_pdb_id not in pdb_id_to_release_date:
             logger.warning(
-                f"Fallback fonformer PDB ID {model_pdb_id} not found in cache, for "
+                f"Fallback conformer PDB ID {model_pdb_id} not found in cache, for "
                 f"molecule {ref_mol_id}, forcing NaN fallback conformer."
             )
+            metadata.set_fallback_to_nan = True
+
+        elif pdb_id_to_release_date[model_pdb_id] is None:
+            logger.warning(
+                f"Release date for fallback conformer PDB ID {model_pdb_id} not found "
+                f"in cache, for molecule {ref_mol_id}, forcing NaN fallback conformer."
+            )
+            metadata.set_fallback_to_nan = True
+
         # Check if the PDB ID's release date is after the cutoff
         elif pdb_id_to_release_date[model_pdb_id] > max_model_pdb_release_date:
             logger.debug(f"Setting fallback conformer to NaN for {ref_mol_id}.")
@@ -852,83 +966,6 @@ def set_nan_fallback_conformer_flag(
             metadata.set_fallback_to_nan = False
 
     return None
-
-
-# TODO: Do this in preprocessing instead to avoid it going out-of-sync with the data?
-def get_model_ranking_fit(pdb_id):
-    """Fetches the model ranking fit entries for all ligands of a single PDB-ID.
-
-    Uses the PDB GraphQL API to fetch the model ranking fit values for all ligands in a
-    single PDB entry. Note that this function will always fetch from the newest version
-    of the PDB and can therefore occasionally give incorrect results for old datasets
-    whose structures have been updated since.
-    """
-    url = "https://data.rcsb.org/graphql"  # RCSB PDB's GraphQL API endpoint
-
-    query = """
-    query GetRankingFit($pdb_id: String!) {
-        entry(entry_id: $pdb_id) {
-            nonpolymer_entities {
-                nonpolymer_entity_instances {
-                    rcsb_id
-                    rcsb_nonpolymer_instance_validation_score {
-                        ranking_model_fit
-                    }
-                }
-            }
-        }
-    }
-    """
-
-    # Prepare the request with the pdb_id as a variable
-    variables = {"pdb_id": pdb_id}
-
-    # Make the request to the GraphQL endpoint using the variables
-    response = requests.post(url, json={"query": query, "variables": variables})
-
-    # Check if the request was successful
-    if response.status_code == 200:
-        try:
-            # Parse the JSON response
-            data = response.json()
-
-            # Safely navigate through data
-            entry_data = data.get("data", {}).get("entry", {})
-            if not entry_data:
-                return {}
-
-            extracted_data = {}
-
-            # Check for nonpolymer_entities
-            nonpolymer_entities = entry_data.get("nonpolymer_entities", [])
-
-            if nonpolymer_entities:
-                for entity in nonpolymer_entities:
-                    for instance in entity.get("nonpolymer_entity_instances", []):
-                        rcsb_id = instance.get("rcsb_id")
-                        validation_score = instance.get(
-                            "rcsb_nonpolymer_instance_validation_score"
-                        )
-
-                        if (
-                            validation_score
-                            and isinstance(validation_score, list)
-                            and validation_score[0]
-                        ):
-                            ranking_model_fit = validation_score[0].get(
-                                "ranking_model_fit"
-                            )
-                            if ranking_model_fit is not None:
-                                extracted_data[rcsb_id] = ranking_model_fit
-
-            return extracted_data
-
-        except (KeyError, TypeError, ValueError) as e:
-            print(f"Error processing response for {pdb_id}: {e}")
-            return {}
-    else:
-        print(f"Request failed with status code {response.status_code}")
-        return {}
 
 
 def assign_ligand_model_fits(
@@ -1157,9 +1194,6 @@ def subsample_chains_by_type(
     Follows AF3 SI 5.8 Monomer Selection Step 4). The function subsamples specific
     chains and deletes all other chains from the cache.
 
-    Note that proteins are sampled as unique cluster representatives, which is not
-    directly stated in the SI but seems logical given that chains are preclustered.
-
     Args:
         dataset_cache (ClusteredDatasetCache):
             The cache to subsample.
@@ -1180,11 +1214,11 @@ def subsample_chains_by_type(
     if random_seed is not None:
         random.seed(random_seed)
 
-    # Store the chain data points grouped by cluster
-    chain_type_to_clusters = {
-        MoleculeType.PROTEIN: defaultdict(list),
-        MoleculeType.DNA: defaultdict(list),
-        MoleculeType.RNA: defaultdict(list),
+    # Store the chain data points grouped by molecule type
+    chain_type_to_datapoints = {
+        MoleculeType.PROTEIN: [],
+        MoleculeType.DNA: [],
+        MoleculeType.RNA: [],
     }
     chain_type_to_n_samples = {
         MoleculeType.PROTEIN: n_protein,
@@ -1192,36 +1226,33 @@ def subsample_chains_by_type(
         MoleculeType.RNA: n_rna,
     }
 
-    # Collect all chain data points of the specified types grouped by cluster
+    # Sort the chain datapoints into their respective molecule type lists
     for pdb_id, structure_data in dataset_cache.structure_data.items():
         for chain_id, chain_data in structure_data.chains.items():
             chain_type = chain_data.molecule_type
 
-            if chain_type not in chain_type_to_clusters:
+            if chain_type not in chain_type_to_datapoints:
                 continue
 
-            chain_type_to_clusters[chain_type][chain_data.cluster_id].append(
+            chain_type_to_datapoints[chain_type].append(
                 ChainDataPoint(pdb_id, chain_id)
             )
 
+    # Subsample the chains, taking N per type except if the count is set to None in
+    # which case all samples are taken
     keep_chain_datapoints = set()
 
-    # Subsample the chains, taking one per cluster except if the count is set to None in
-    # which case all samples are taken
-    for chain_type, clusters in chain_type_to_clusters.items():
+    for chain_type, datapoints in chain_type_to_datapoints.items():
         n_samples = chain_type_to_n_samples[chain_type]
 
         # Take every single datapoint if n_samples is None
         if n_samples is None:
-            for chain_datapoints in clusters.values():
-                keep_chain_datapoints.update(chain_datapoints)
+            keep_chain_datapoints.update(datapoints)
 
-        # Otherwise, take 1 sample from n_samples clusters
+        # Otherwise, take N random samples
         else:
-            sampled_clusters = random.sample(list(clusters.keys()), n_samples)
-
-            for cluster_id in sampled_clusters:
-                keep_chain_datapoints.add(random.choice(clusters[cluster_id]))
+            sampled_datapoints = random.sample(datapoints, n_samples)
+            keep_chain_datapoints.update(sampled_datapoints)
 
     # Remove everything outside of the selected chains
     filter_cache_to_specified_chains(dataset_cache, keep_chain_datapoints)
@@ -1676,70 +1707,150 @@ def filter_chains_by_metric_eligibility(
     return structure_data
 
 
-def select_final_validation_data(
-    unfiltered_cache: ValidationDatasetCache,
-    monomer_structure_data: dict[str, ValidationDatasetStructureData],
-    multimer_structure_data: dict[str, ValidationDatasetStructureData],
-) -> None:
-    """Selects the final targets and marks chains/interfaces to score on.
-
-    This will create the final validation dataset cache by subsetting the unfiltered
-    cache only to the relevant PDB-IDs, and then turning on the use_metrics flag only
-    for select chains and interfaces coming out of the multimer and monomer sets. Note
-    that we are not scoring validation metrics on all low-homology chains and interfaces
-    of each target in the final validation set, but only those that are part of the
-    selected monomer and multimer sets.
+def select_one_per_cluster(
+    datapoints: list[ChainDataPoint | InterfaceDataPoint],
+    cache: ValidationDatasetCache,
+    random_seed: int | None = None,
+) -> list[ChainDataPoint] | list[InterfaceDataPoint]:
+    """Selects one random datapoint per cluster from the provided list.
 
     Args:
-        unfiltered_cache: ValClusteredDatasetCache
-            Preliminary validation dataset cache corresponding to the full proto
-            validation set, after the initial time- and token-based filtering.
-        monomer_structure_data: dict[str, ValClusteredDatasetStructureData]
-            The monomer set of SI 5.8, containing the subsampled low-homology polymer
-            chains and metric-eligible low-homology interfaces.
-        multimer_structure_data: dict[str, ValClusteredDatasetStructureData]
-            The multimer set of SI 5.8, containing subsampled low-homology interfaces
-            and their constituent chains.
-
+        datapoints: List of chain or interface datapoints.
+        cache: The cache to look up cluster IDs from.
+        random_seed: Random seed for reproducibility.
 
     Returns:
-        None, the filtered_structure_data is updated in-place.
+        Filtered list with one datapoint per cluster.
     """
-    # First subset the unfiltered cache to only the relevant PDB-IDs
-    relevant_pdb_ids = set(monomer_structure_data.keys()) | set(
-        multimer_structure_data.keys()
-    )
-    structure_data = unfiltered_cache.structure_data
-    structure_data = {pdb_id: structure_data[pdb_id] for pdb_id in relevant_pdb_ids}
+    if random_seed is not None:
+        random.seed(random_seed)
 
-    for pdb_id, structure_data_entry in structure_data.items():
-        # Go through the monomer and multimer sets sequentially
-        for set_name, set_structure_data in zip(
-            ("monomer", "multimer"),
-            (
-                monomer_structure_data,
-                multimer_structure_data,
-            ),
-            strict=True,
+    # Group by cluster_id
+    cluster_to_datapoints = defaultdict(list)
+
+    for dp in datapoints:
+        if isinstance(dp, ChainDataPoint):
+            cluster_id = cache.structure_data[dp.pdb_id].chains[dp.chain_id].cluster_id
+        else:  # InterfaceDataPoint
+            cluster_id = (
+                cache.structure_data[dp.pdb_id].interfaces[dp.interface_id].cluster_id
+            )
+        cluster_to_datapoints[cluster_id].append(dp)
+
+    # Pick one per cluster
+    return [random.choice(dps) for dps in cluster_to_datapoints.values()]
+
+
+def select_final_validation_data(
+    val_dataset_cache: ValidationDatasetCache,
+    selected_chains: list[ChainDataPoint],
+    selected_interfaces: list[InterfaceDataPoint],
+    random_seed: int | None = None,
+) -> None:
+    """Subsets cache and marks cluster representatives with priority.
+
+    1. Subsets cache to PDB IDs from selected chains/interfaces
+    2. Marks selected chains/interfaces as cluster representatives
+    3. For remaining clusters, picks additional representatives from
+       metric-eligible chains/interfaces in the subsetted PDBs
+    4. Enables use_metrics for all representatives
+
+    Args:
+        val_dataset_cache: The full validation dataset cache.
+        selected_chains: Chain datapoints from monomer selection.
+        selected_interfaces: Interface datapoints from multimer selection.
+        random_seed: Random seed for reproducibility when picking additional
+            representatives.
+
+    Returns:
+        None, modifies val_dataset_cache in place.
+    """
+    if random_seed is not None:
+        random.seed(random_seed)
+
+    # Step 1: Collect PDB IDs and subset cache
+    monomer_pdb_ids = {dp.pdb_id for dp in selected_chains}
+    multimer_pdb_ids = {dp.pdb_id for dp in selected_interfaces}
+    selected_pdb_ids = monomer_pdb_ids | multimer_pdb_ids
+
+    val_dataset_cache.structure_data = {
+        pdb_id: data
+        for pdb_id, data in val_dataset_cache.structure_data.items()
+        if pdb_id in selected_pdb_ids
+    }
+
+    # Step 2: Track which subset each PDB came from for logging purposes
+    pdb_id_to_source = {
+        pdb_id: "monomer" if pdb_id in monomer_pdb_ids else "multimer"
+        for pdb_id in selected_pdb_ids
+    }
+
+    # Step 3: Turn on metrics for selected chains/interfaces and track which clusters
+    # are already represented
+    represented_clusters: set[str] = set()
+
+    # Iterate through all chains and interfaces
+    for dp in itertools.chain(selected_chains, selected_interfaces):
+        pdb_id = dp.pdb_id
+        structure_data = val_dataset_cache.structure_data[pdb_id]
+
+        if isinstance(dp, ChainDataPoint):
+            dp_data = structure_data.chains[dp.chain_id]
+        else:
+            dp_data = structure_data.interfaces[dp.interface_id]
+
+        # Turn on metrics and mark the cluster as represented
+        dp_data.use_metrics = True
+        represented_clusters.add(dp_data.cluster_id)
+
+        # Store which subset the PDB came from
+        dp_data.source_subset = pdb_id_to_source[pdb_id]
+
+    # Step 4: Collect chains/interfaces in the PDBs that are metric-eligible and not yet
+    # "represented"
+    non_represented_dps: list[ChainDataPoint | InterfaceDataPoint] = []
+
+    for pdb_id, structure_data in val_dataset_cache.structure_data.items():
+        for dp_id, metadata in itertools.chain(
+            structure_data.chains.items(), structure_data.interfaces.items()
         ):
-            if pdb_id not in set_structure_data:
-                continue
+            if (
+                metadata.metric_eligible
+                and metadata.cluster_id not in represented_clusters
+            ):
+                if isinstance(metadata, ValidationDatasetChainData):
+                    non_represented_dps.append(
+                        ChainDataPoint(
+                            pdb_id=pdb_id,
+                            chain_id=dp_id,
+                        )
+                    )
+                else:
+                    non_represented_dps.append(
+                        InterfaceDataPoint(
+                            pdb_id=pdb_id,
+                            interface_id=dp_id,
+                        )
+                    )
 
-            # Activate metrics for all chains in the monomer/multimer sets
-            for chain_id in set_structure_data[pdb_id].chains:
-                structure_data_entry.chains[chain_id].use_metrics = True
+    # Step 5: Pick random representatives from non-represented clusters
+    subsampled_dps = select_one_per_cluster(
+        non_represented_dps, val_dataset_cache, random_seed=random_seed
+    )
 
-                # Add this for logging purposes
-                structure_data_entry.chains[chain_id].source_subset = set_name
+    # Step 6: Mark selected representatives to use metrics as well
+    for dp in subsampled_dps:
+        pdb_id = dp.pdb_id
+        structure_data = val_dataset_cache.structure_data[pdb_id]
 
-            # Activate metrics for all interfaces in the monomer/multimer sets
-            for interface_id in set_structure_data[pdb_id].interfaces:
-                structure_data_entry.interfaces[interface_id].use_metrics = True
+        if isinstance(dp, ChainDataPoint):
+            dp_data = structure_data.chains[dp.chain_id]
+        else:
+            dp_data = structure_data.interfaces[dp.interface_id]
 
-                # Add this for logging purposes
-                structure_data_entry.interfaces[interface_id].source_subset = set_name
-
-    unfiltered_cache.structure_data = structure_data
+        # Turn on metrics and store source of original PDB-ID
+        dp_data.use_metrics = True
+        dp_data.source_subset = pdb_id_to_source[pdb_id]
 
 
 def filter_only_ligand_ligand_metrics(

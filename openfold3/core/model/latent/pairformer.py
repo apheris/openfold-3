@@ -1,4 +1,6 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
+# Copyright 2026 Advanced Micro Devices, Inc.
 # Copyright 2025 NVIDIA Corporation
 # Copyright 2021 DeepMind Technologies Limited
 #
@@ -27,11 +29,8 @@ from openfold3.core.model.latent.base_blocks import PairBlock
 from openfold3.core.model.layers.attention_pair_bias import AttentionPairBias
 from openfold3.core.model.layers.transition import SwiGLUTransition
 from openfold3.core.utils.checkpointing import checkpoint_blocks
-from openfold3.core.utils.chunk_utils import (
-    CUEQ_MAX_CHUNK_SIZE,
-    DEFAULT_MAX_CHUNK_SIZE,
-    ChunkSizeTuner,
-)
+from openfold3.core.utils.chunk_utils import ChunkSizeTuner
+from openfold3.core.utils.device_utils import empty_device_cache
 from openfold3.core.utils.tensor_utils import add
 
 
@@ -109,7 +108,6 @@ class PairFormerBlock(nn.Module):
             c_z=c_z,
             c_hidden=c_hidden_pair_bias,
             no_heads=no_heads_pair_bias,
-            use_ada_layer_norm=False,
             gating=True,
             inf=inf,
             linear_init_params=linear_init_params.att_pair_bias,
@@ -130,6 +128,7 @@ class PairFormerBlock(nn.Module):
         chunk_size: int | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         inplace_safe: bool = False,
         _mask_trans: bool = True,
@@ -156,6 +155,9 @@ class PairFormerBlock(nn.Module):
                 update kernel and attention kernel. When both this and
                 use_deepspeed_evo_attention are True, the cuEquivariance
                 kernel is only used for triangle attention
+            use_triton_triangle_kernels:
+                Whether to use Triton triangle attention kernel.
+                Mutually exclusive with use_deepspeed_evo_attention.
             use_lma:
                 Whether to use low-memory attention during inference.
                 Mutually exclusive with use_deepspeed_evo_attention.
@@ -180,22 +182,21 @@ class PairFormerBlock(nn.Module):
             chunk_size=chunk_size,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             inplace_safe=inplace_safe,
             _mask_trans=_mask_trans,
             _attn_chunk_size=_attn_chunk_size,
         )
 
+        # TODO: Add back triton and cueq APB kernel
         s = add(
             s,
             self.attn_pair_bias(
                 a=s,
                 z=z,
-                s=None,
                 mask=single_mask,
-                use_deepspeed_evo_attention=use_deepspeed_evo_attention,
-                use_cueq_triangle_kernels=use_cueq_triangle_kernels,
-                use_lma=use_lma,
+                use_high_precision_attention=True,
             ),
             inplace=inplace_safe,
         )
@@ -280,8 +281,8 @@ class PairFormerStack(nn.Module):
                 torch checkpointing will be used (DeepSpeed does not support
                 this feature)
             clear_cache_between_blocks:
-                Whether to clear CUDA's GPU memory cache between blocks of the
-                stack. Slows down each block but can reduce fragmentation
+                Whether to clear the accelerator's memory cache between blocks
+                of the stack. Slows down each block but can reduce fragmentation
             tune_chunk_size:
                 Whether to dynamically tune the module's chunk size
         """
@@ -325,6 +326,7 @@ class PairFormerStack(nn.Module):
         chunk_size: int | None,
         use_deepspeed_evo_attention: bool,
         use_cueq_triangle_kernels: bool,
+        use_triton_triangle_kernels: bool,
         use_lma: bool,
         inplace_safe: bool,
         _mask_trans: bool,
@@ -345,6 +347,7 @@ class PairFormerStack(nn.Module):
                 chunk_size=chunk_size,
                 use_deepspeed_evo_attention=use_deepspeed_evo_attention,
                 use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+                use_triton_triangle_kernels=use_triton_triangle_kernels,
                 use_lma=use_lma,
                 inplace_safe=inplace_safe,
                 _mask_trans=_mask_trans,
@@ -353,19 +356,20 @@ class PairFormerStack(nn.Module):
         ]
 
         if self.clear_cache_between_blocks:
+            device = s.device
 
             def block_with_cache_clear(block, *args, **kwargs):
-                torch.cuda.empty_cache()
+                empty_device_cache(device)
                 return block(*args, **kwargs)
 
             blocks = [partial(block_with_cache_clear, b) for b in blocks]
 
         if chunk_size is not None and self.chunk_size_tuner is not None:
             assert not self.training
-            max_chunk_size = (
-                CUEQ_MAX_CHUNK_SIZE
-                if use_cueq_triangle_kernels
-                else DEFAULT_MAX_CHUNK_SIZE
+            use_flash_kernels = (
+                use_cueq_triangle_kernels
+                or use_triton_triangle_kernels
+                or use_deepspeed_evo_attention
             )
             tuned_chunk_size = self.chunk_size_tuner.tune_chunk_size(
                 representative_fn=blocks[0],
@@ -374,13 +378,10 @@ class PairFormerStack(nn.Module):
                     s.clone(),
                     z.clone(),
                 ),
-                min_chunk_size=chunk_size,
-                max_chunk_size=max_chunk_size,
+                max_chunk_size=chunk_size,
             )
             attn_chunk = (
-                tuned_chunk_size
-                if use_cueq_triangle_kernels
-                else (tuned_chunk_size // 4)
+                tuned_chunk_size if use_flash_kernels else max(1, tuned_chunk_size // 4)
             )
             blocks = [
                 partial(
@@ -388,7 +389,7 @@ class PairFormerStack(nn.Module):
                     chunk_size=tuned_chunk_size,
                     # A temporary measure to address torch's occasional
                     # inability to allocate large tensors
-                    _attn_chunk_size=max(chunk_size, attn_chunk),
+                    _attn_chunk_size=attn_chunk,
                 )
                 for b in blocks
             ]
@@ -404,6 +405,7 @@ class PairFormerStack(nn.Module):
         chunk_size: int | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         inplace_safe: bool = False,
         _mask_trans: bool = True,
@@ -424,6 +426,9 @@ class PairFormerStack(nn.Module):
             use_deepspeed_evo_attention:
                 Whether to use DeepSpeed memory efficient kernel.
                 Mutually exclusive with use_lma.
+            use_triton_triangle_kernels:
+                Whether to use Triton triangle attention kernel.
+                Mutually exclusive with use_deepspeed_evo_attention.
             use_lma:
                 Whether to use low-memory attention during inference.
                 Mutually exclusive with use_deepspeed_evo_attention.
@@ -445,6 +450,7 @@ class PairFormerStack(nn.Module):
             chunk_size=chunk_size,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             inplace_safe=inplace_safe,
             _mask_trans=_mask_trans,

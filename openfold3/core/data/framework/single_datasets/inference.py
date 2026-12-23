@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ Inference class template for first inference pipeline prototype.
 
 import itertools
 import logging
+import random
 import traceback
 
 import pandas as pd
@@ -40,8 +41,10 @@ from openfold3.core.data.pipelines.featurization.msa import (
     MsaFeaturizerOF3,
     MsaFeaturizerOF3Config,
 )
+from openfold3.core.data.pipelines.featurization.pocket_constraints import (
+    create_pocket_sampling_features,
+)
 from openfold3.core.data.pipelines.featurization.structure import (
-    TOKEN_DIM_INDEX_MAP,
     featurize_structure_of3,
 )
 from openfold3.core.data.pipelines.featurization.template import (
@@ -89,6 +92,7 @@ class InferenceDataset(Dataset):
         self.query_cache = self.query_set.queries
 
         self.seeds: list = dataset_config.seeds
+        self.skip_datapoints = set(dataset_config.skip_datapoints)
         self.world_size = world_size
 
         # Main alignments
@@ -111,6 +115,9 @@ class InferenceDataset(Dataset):
         )
         if self.template_preprocessor_settings.preparse_structures:
             self.template_preprocessor_settings.structure_file_format = "npz"
+
+        # Pocket sampling
+        self.pocket_sampling_settings = dataset_config.pocket_sampling
 
         # Parse CCD
         if dataset_config.ccd_file_path is not None:
@@ -144,7 +151,12 @@ class InferenceDataset(Dataset):
         )
 
         qid_values, seed_values = zip(
-            *[(q, s) for q, s in itertools.product(qids, self.seeds)], strict=True
+            *[
+                (q, s)
+                for q, s in itertools.product(qids, self.seeds)
+                if (q, s) not in self.skip_datapoints
+            ],
+            strict=True,
         )
 
         _datapoint_cache = pd.DataFrame(
@@ -157,7 +169,9 @@ class InferenceDataset(Dataset):
         self.datapoint_cache = pad_to_world_size(_datapoint_cache, self.world_size)
 
     @staticmethod
-    def get_structure_with_ref_mols(query: Query) -> StructureWithReferenceMolecules:
+    def get_structure_with_ref_mols(
+        query: Query, rng: random.Random | None = None
+    ) -> StructureWithReferenceMolecules:
         """Creates a preprocessed AtomArray and reference molecules from the query.
 
         Parses the Query object into a full AtomArray and processed reference molecules
@@ -165,10 +179,9 @@ class InferenceDataset(Dataset):
         molecule components in the query. The returned AtomArray follows the chain IDs
         given in the Query object. If a chain specifies multiple chain IDs, repeated
         identical chains with those IDs will be constructed and given the same entity
-        ID. Residue names will be inferred from the sequence or CCD codes. If a ligand
-        is specified through a SMILES string, it will be named as "LIG-X", where X
-        starts at 1 and is incremented for each unnamed ligand entity found in the
-        Query.
+        ID. Residue names will be inferred from the sequence or CCD codes. SMILES
+        ligands use an explicit ``ligand_name`` when provided and otherwise retain
+        their deterministic ``LIG0``, ``LIG1``, ... defaults.
 
         Additionally, this method adds tokenization information (token IDs) and token
         positions to the AtomArray, which are required by other functions in the
@@ -177,6 +190,8 @@ class InferenceDataset(Dataset):
         Args:
             query (Query):
                 The Query object containing the chains to construct the structure from.
+            rng (random.Random | None):
+                Conformer generation seed source; defaults to the ambient stdlib RNG.
 
         Returns:
             StructureWithReferenceMolecules:
@@ -186,6 +201,7 @@ class InferenceDataset(Dataset):
         # Gets AtomArray and processed reference molecules with conformers
         atom_array, processed_reference_molecules = structure_with_ref_mols_from_query(
             query=query,
+            rng=rng,
         )
 
         # Add token-related IDs
@@ -201,13 +217,13 @@ class InferenceDataset(Dataset):
         atom_array: AtomArray,
         processed_reference_molecules: list[ProcessedReferenceMolecule],
         n_tokens: int,
+        generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
         """Creates the target structure features."""
 
         target_structure_features = featurize_structure_of3(
             atom_array=atom_array,
             n_tokens=n_tokens,
-            token_dim_index_map=TOKEN_DIM_INDEX_MAP,
             is_gt=False,
             add_perm_features=False,
         )
@@ -216,6 +232,7 @@ class InferenceDataset(Dataset):
         reference_conformer_features = featurize_reference_conformers_of3(
             processed_ref_mol_list=processed_reference_molecules,
             add_ref_space_uid_to_perm=False,
+            generator=generator,
         )
 
         # Wrap up features
@@ -259,7 +276,8 @@ class InferenceDataset(Dataset):
             atom_array=atom_array,
             n_templates=self.template_settings.n_templates,
             take_top_k=self.template_settings.take_top_k,
-            template_cache_directory=None,
+            min_n_tokens_per_chain=self.template_settings.min_n_tokens_per_chain,
+            template_cache_directory=self.template_preprocessor_settings.cache_directory,
             assembly_data=assembly_data,
             template_structures_directory=self.template_preprocessor_settings.structure_directory,
             template_structure_array_directory=self.template_preprocessor_settings.structure_array_directory,
@@ -272,24 +290,47 @@ class InferenceDataset(Dataset):
             template_slice_collection=template_slice_collection,
             n_templates=self.template_settings.n_templates,
             n_tokens=n_tokens,
-            min_bin=self.template_settings.distogram.min_bin,
-            max_bin=self.template_settings.distogram.max_bin,
-            n_bins=self.template_settings.distogram.n_bins,
         )
 
         return template_features
 
+    def _pocket_sampling_features(
+        self,
+        query: Query,
+        atom_array: AtomArray,
+        processed_reference_molecules: list[ProcessedReferenceMolecule],
+    ) -> dict:
+        """Features for in-memory pocket proposal/refinement."""
+        return create_pocket_sampling_features(
+            query=query,
+            atom_array=atom_array,
+            processed_reference_molecules=processed_reference_molecules,
+            settings=self.pocket_sampling_settings,
+        )
+
     def create_all_features(
         self,
         query: Query,
+        rng: random.Random | None = None,
+        generator: torch.Generator | None = None,
     ) -> dict:
-        """Creates all features for a single datapoint."""
+        """Creates all features for a single datapoint.
+
+        ``rng`` and ``generator`` seed the two draws reached on the default
+        configuration: RDKit conformer generation (stdlib) and reference-coordinate
+        augmentation (torch). ``None`` falls back to the ambient generators.
+
+        The numpy draws under ``template.take_top_k=False`` and
+        ``msa.subsample_main=True`` are not threaded; both default off for inference,
+        so overriding either makes that draw depend on ambient numpy state again.
+        """
 
         features = {}
 
         # Create initial AtomArray and ReferenceMolecules from query entry
         structure_objs = self.get_structure_with_ref_mols(
             query=query,
+            rng=rng,
         )
         preprocessed_atom_array, processed_reference_molecules = structure_objs
 
@@ -303,6 +344,7 @@ class InferenceDataset(Dataset):
             atom_array=preprocessed_atom_array,
             processed_reference_molecules=processed_reference_molecules,
             n_tokens=n_tokens,
+            generator=generator,
         )
         features.update(structure_features)
 
@@ -318,6 +360,14 @@ class InferenceDataset(Dataset):
         )
         features.update(template_features)
 
+        features.update(
+            self._pocket_sampling_features(
+                query=query,
+                atom_array=preprocessed_atom_array,
+                processed_reference_molecules=processed_reference_molecules,
+            )
+        )
+
         return features
 
     def __getitem__(
@@ -330,8 +380,12 @@ class InferenceDataset(Dataset):
         seed = datapoint["seed"]
         is_repeated_sample = bool(datapoint["repeated_sample"])
 
+        # Per-datapoint streams, so feature creation never mutates global RNG state.
+        rng = random.Random(int(seed))
+        generator = torch.Generator().manual_seed(int(seed))
+
         try:
-            features = self.create_all_features(query)
+            features = self.create_all_features(query, rng=rng, generator=generator)
             features["query_id"] = query_id
             features["seed"] = torch.tensor([seed])
             features["repeated_sample"] = torch.tensor(

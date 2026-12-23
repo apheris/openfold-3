@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,7 +24,7 @@ from typing import Literal, TypeAlias, TypeVar
 
 import lmdb
 
-from openfold3.core.data.primitives.caches.lmdb import LMDBDict
+from openfold3.core.data.primitives.caches.lmdb import LMDBDict, LMDBEnv
 from openfold3.core.data.resources.residues import MoleculeType
 
 K = TypeVar("K")
@@ -135,6 +135,7 @@ class PreprocessingDataCache:
             # rerunning preprocessing
             elif status == "failed":
                 release_date = None
+                experimental_method = None
                 resolution = None
                 chains = None
                 interfaces = None
@@ -388,6 +389,7 @@ class PreprocessingReferenceMoleculeData:
     fallback_conformer_pdb_id: str | None
     canonical_smiles: str
     residue_count: int  # TODO: Remove this from after-preprocessing caches except Val
+    fallback_conformer_source: str | None = None
 
 
 PreprocessingReferenceMoleculeCache: TypeAlias = dict[
@@ -414,7 +416,7 @@ class DatasetCache:
     # TODO: update parsers for this base class
     @classmethod
     def from_json(cls, file: Path) -> DatasetCache:
-        """Costructs a datacache from a json.
+        """Constructs a datacache from a json.
 
         Args:
             file (Path):
@@ -434,6 +436,7 @@ class DatasetCache:
             reference_molecule_data=cls._parse_ref_mol_data_json(data),
         )
 
+    @staticmethod
     def _parse_type_json(data: dict) -> None:
         # Remove _type field (already an internal private attribute so shouldn't be
         # defined as an explicit field)
@@ -441,6 +444,7 @@ class DatasetCache:
             # This is conditional for legacy compatibility, should be removed after
             del data["_type"]
 
+    @staticmethod
     def _parse_name_json(data: dict) -> str:
         return data["name"]
 
@@ -478,6 +482,15 @@ class DatasetCache:
             per_ref_mol_data_fmt = cls._ref_mol_data_format(**per_ref_mol_data)
             ref_mol_data[ref_mol_id] = per_ref_mol_data_fmt
         return ref_mol_data
+
+    def release_connections(self) -> None:
+        """
+        Close any open backend connections so fork inherits clean state.
+        Each backend reopens lazily on next access. No-op for plain dicts.
+        """
+        for attr in (self.structure_data, self.reference_molecule_data):
+            if hasattr(attr, "close"):
+                attr.close()
 
     def to_json(self, file: Path) -> None:
         """Write the dataset cache to a JSON file.
@@ -523,27 +536,29 @@ class DatasetCache:
             DatasetCache:
                 The constructed datacache.
         """
-
-        lmdb_env = lmdb.open(
-            str(lmdb_directory), readonly=True, lock=False, subdir=True
-        )
-
-        with lmdb_env.begin() as transaction:
+        lmdb_env = LMDBEnv(str(lmdb_directory))
+        with lmdb_env.get().begin() as transaction:
             _ = cls._parse_type_lmdb(transaction, str_encoding)
             name = cls._parse_name_lmdb(transaction, str_encoding)
-            structure_data = cls._parse_structure_data_lmdb(
-                lmdb_env, str_encoding, structure_data_encoding
-            )
-            reference_molecule_data = cls._parse_ref_mol_data_lmdb(
-                lmdb_env, str_encoding, reference_molecule_data_encoding
-            )
 
-            return cls(
-                name=name,
-                structure_data=structure_data,
-                reference_molecule_data=reference_molecule_data,
-            )
+        structure_data = cls._parse_structure_data_lmdb(
+            lmdb_env=lmdb_env,
+            str_encoding=str_encoding,
+            structure_data_encoding=structure_data_encoding,
+        )
+        reference_molecule_data = cls._parse_ref_mol_data_lmdb(
+            lmdb_env=lmdb_env,
+            str_encoding=str_encoding,
+            reference_molecule_data_encoding=reference_molecule_data_encoding,
+        )
 
+        return cls(
+            name=name,
+            structure_data=structure_data,
+            reference_molecule_data=reference_molecule_data,
+        )
+
+    @staticmethod
     def _parse_type_lmdb(
         transaction: lmdb.Transaction, str_encoding: Literal["utf-8", "pkl"]
     ) -> str:
@@ -555,6 +570,7 @@ class DatasetCache:
 
         return _type
 
+    @staticmethod
     def _parse_name_lmdb(
         transaction: lmdb.Transaction, str_encoding: Literal["utf-8", "pkl"]
     ) -> str:
@@ -566,15 +582,12 @@ class DatasetCache:
 
         return name
 
+    @staticmethod
     def _parse_structure_data_lmdb(
-        lmdb_env: lmdb.Environment,
+        lmdb_env: LMDBEnv,
         str_encoding: Literal["utf-8", "pkl"],
         structure_data_encoding: Literal["utf-8", "pkl"],
     ) -> LMDBDict:
-        from openfold3.core.data.primitives.caches.lmdb import (
-            LMDBDict,
-        )
-
         return LMDBDict(
             lmdb_env=lmdb_env,
             prefix="structure_data",
@@ -582,15 +595,12 @@ class DatasetCache:
             value_encoding=structure_data_encoding,
         )
 
+    @staticmethod
     def _parse_ref_mol_data_lmdb(
-        lmdb_env: lmdb.Environment,
+        lmdb_env: LMDBEnv,
         str_encoding: Literal["utf-8", "pkl"],
         reference_molecule_data_encoding: Literal["utf-8", "pkl"],
     ) -> LMDBDict:
-        from openfold3.core.data.primitives.caches.lmdb import (
-            LMDBDict,
-        )
-
         return LMDBDict(
             lmdb_env=lmdb_env,
             prefix="reference_molecule_data",
@@ -686,6 +696,7 @@ class DatasetReferenceMoleculeData:
     fallback_conformer_pdb_id: str | None
     canonical_smiles: str
     set_fallback_to_nan: bool
+    fallback_conformer_source: str | None = None
 
 
 DictOrLMDBDict: TypeAlias = dict[K, V] | LMDBDict[K, V]
@@ -753,6 +764,10 @@ class ValidationDatasetChainData(ClusteredDatasetChainData):
             selected for metrics) subset in the validation set construction (see SI
             5.8). This is mostly for debugging / informative purposes and not required
             by the model.
+        sabdab_annotation (Literal["AB-H", "AB-L", "AG"] | None):
+            Indicates whether this chain is annotated in SAbDab as an antibody heavy
+            chain ("AB-H"), antibody light chain ("AB-L"), or antigen ("AG"). Only
+            applies to antibody-antigen complexes.
     """
 
     # Adds the following fields:
@@ -761,6 +776,7 @@ class ValidationDatasetChainData(ClusteredDatasetChainData):
     use_metrics: bool
     ranking_model_fit: float | None
     source_subset: Literal["monomer", "multimer", "base"] | None
+    sabdab_annotation: Literal["AB-H", "AB-L", "AG"] | None = None
 
 
 @dataclass
@@ -769,6 +785,14 @@ class ProteinMonomerChainData:
 
     alignment_representative_id: str | None
     template_ids: list[str] | None
+    index: int
+
+
+@dataclass
+class RNAMonomerChainData:
+    """Chain-wise data for RNA monomers."""
+
+    alignment_representative_id: str | None
     index: int
 
 
@@ -817,7 +841,7 @@ class ClusteredDatasetStructureData:
     """Structure data with clusters and added metadata."""
 
     release_date: datetime.date
-    resolution: float
+    resolution: float | None
     chains: dict[str, ClusteredDatasetChainData]
     interfaces: dict[str, ClusteredDatasetInterfaceData]
 
@@ -827,7 +851,7 @@ class ValidationDatasetStructureData:
     """Structure data wrapper for validation set."""
 
     release_date: datetime.date
-    resolution: float
+    resolution: float | None
     token_count: int
     chains: dict[str, ValidationDatasetChainData]
     interfaces: dict[str, ClusteredDatasetInterfaceData]
@@ -840,6 +864,13 @@ class ProteinMonomerStructureData:
     chains: dict[str, ProteinMonomerChainData]
 
 
+@dataclass
+class RNAMonomerStructureData:
+    """Structure data for RNA monomers."""
+
+    chains: dict[str, RNAMonomerChainData]
+
+
 ClusteredDatasetStructureDataCache: TypeAlias = DictOrLMDBDict[
     str, ClusteredDatasetStructureData
 ]
@@ -849,6 +880,7 @@ ValClusteredDatasetStructureDataCache: TypeAlias = DictOrLMDBDict[
 ProteinMonomerStructureDataCache: TypeAlias = DictOrLMDBDict[
     str, ProteinMonomerStructureData
 ]
+RNAMonomerStructureDataCache: TypeAlias = DictOrLMDBDict[str, RNAMonomerStructureData]
 
 
 # --- Reference molecule dataclasses ---
@@ -857,7 +889,7 @@ class ValidationDatasetReferenceMoleculeData(DatasetReferenceMoleculeData):
     """Reference molecule data for validation set."""
 
     # Adds the following field:
-    residue_count: int
+    residue_count: int = 1
 
 
 # --- Dataset caches ---
@@ -938,14 +970,52 @@ class ProteinMonomerDatasetCache(DatasetCache):
         return structure_data
 
 
+@register_datacache
+@dataclass
+class RNAMonomerDatasetCache(DatasetCache):
+    """Full data cache for RNA monomer data from AF2."""
+
+    name: str
+    structure_data: RNAMonomerStructureDataCache
+    reference_molecule_data: DatasetReferenceMoleculeCache
+    _chain_data_format = RNAMonomerChainData
+    _ref_mol_data_format = DatasetReferenceMoleculeData
+    _structure_data_format = RNAMonomerStructureData
+
+    @classmethod
+    def _parse_structure_data_json(cls, data: dict) -> dict:
+        # Format structure data
+        structure_data = {}
+        for pdb_id, per_structure_data in data["structure_data"].items():
+            chain_data = per_structure_data.pop("chains")
+
+            # Extract all chain data into respective chain data format
+            chains = {
+                chain_id: cls._chain_data_format(**chain_data[chain_id])
+                for chain_id in chain_data
+            }
+
+            # Combine chain and interface data with remaining structure data
+            structure_data[pdb_id] = cls._structure_data_format(
+                chains=chains, **per_structure_data
+            )
+        return structure_data
+
+
 # Grouped type-aliases for more convenient type-hinting of general-purpose functions
-ChainData: TypeAlias = PreprocessingChainData | PDBChainData | ProteinMonomerChainData
+ChainData: TypeAlias = (
+    PreprocessingChainData
+    | PDBChainData
+    | ProteinMonomerChainData
+    | RNAMonomerChainData
+)
 StructureDataCache: TypeAlias = (
     PreprocessingStructureDataCache
     | DisorderedPreprocessingStructureDataCache
     | ClusteredDatasetStructureDataCache
     | ValClusteredDatasetStructureDataCache
     | ProteinMonomerStructureDataCache
+    | RNAMonomerStructureDataCache
 )
 ReferenceMoleculeCache: TypeAlias = (
     PreprocessingReferenceMoleculeCache | DatasetReferenceMoleculeCache

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -52,12 +52,21 @@ class ExponentialMovingAverage:
         """
         super().__init__()
 
-        def clone_param(t):
-            return t.clone().detach()
-
-        self.params = tensor_tree_map(clone_param, model.state_dict())
+        self.params = {}
+        model_params = model.state_dict()
+        if "version_tensor" in model_params:
+            self.params["version_tensor"] = (
+                model_params["version_tensor"].detach().clone()
+            )
         self.decay = decay
         self.submodules_to_update = submodules_to_update
+        self.device = next(model.parameters()).device
+
+    def init_params(self, model: torch.nn.Module):
+        def clone_param(t):
+            return t.detach().clone()
+
+        self.params = tensor_tree_map(clone_param, model.state_dict())
         self.device = next(model.parameters()).device
 
     def to(self, device):

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -139,8 +139,8 @@ def assert_resid_asym_refuid_match(features):
 
     assert torch.isin(ref_space_uid_pos[0], result_tensor_pos[0]).all(), (
         "Mismatch between changing positions of ref_space_uid and atom-broadcasted "
+        "residue_index-asym_id tuples."
     )
-    "residue_index-asym_id tuples."
 
 
 def assert_atom_pos_resolved(features):
@@ -199,11 +199,12 @@ def assert_no_all_zero_idxs(features):
         "is_ligand",
     ]
     for idx_key in index_keys:
-        torch.any(~(features[idx_key] == 0)), f"Tensor '{idx_key}' contains all zeros."
+        assert torch.any(~(features[idx_key] == 0)), (
+            f"Tensor '{idx_key}' contains all zeros."
+        )
     for idx_key in index_keys:
-        (
-            torch.any(~(features["ground_truth"][idx_key] == 0)),
-            f"GT tensor '{idx_key}' contains all zeros.",
+        assert torch.any(~(features["ground_truth"][idx_key] == 0)), (
+            f"GT tensor '{idx_key}' contains all zeros."
         )
 
 
@@ -337,48 +338,44 @@ FULL_TOKEN_DIM_INDEX_MAP = {
     "num_atoms_per_token": [-1],
     "is_atomized": [-1],
     "start_atom_index": [-1],
-    "msa": [-2],
+    "msa": [-1],
     "has_deletion": [-1],
     "deletion_value": [-1],
     "profile": [-2],
     "deletion_mean": [-1],
-    "template_restype": [-2],
+    "template_restype": [-1],
     "template_pseudo_beta_mask": [-1],
     "template_backbone_frame_mask": [-1],
-    "template_distogram": [-2, -3],
-    "template_unit_vector": [-2, -3],
+    "template_pseudo_beta_coords": [-2],
+    "template_frame_atom_coords": [-3],
 }
 FULL_MSA_DIM_INDEX_MAP = {
-    "msa": [-3],
+    "msa": [-2],
     "has_deletion": [-2],
     "deletion_value": [-2],
 }
 FULL_TEMPLATE_DIM_INDEX_MAP = {
-    "template_restype": [-3],
+    "template_restype": [-2],
     "template_pseudo_beta_mask": [-2],
     "template_backbone_frame_mask": [-2],
-    "template_distogram": [-4],
-    "template_unit_vector": [-4],
+    "template_pseudo_beta_coords": [-3],
+    "template_frame_atom_coords": [-4],
 }
 FULL_OTHER_DIM_INDEX_MAP = {
     "restype": [-1],
     "ref_pos": [-1],
     "ref_element": [-1],
     "ref_atom_name_chars": [-1, -2],
-    "msa": [-1],
-    "template_restype": [-1],
-    "template_distogram": [-1],
-    "template_unit_vector": [-1],
+    "template_pseudo_beta_coords": [-1],
+    "template_frame_atom_coords": [-1, -2],
 }
 FULL_OTHER_DIM_SIZE_MAP = {
     "restype": [32],
     "ref_pos": [3],
     "ref_element": [119],
     "ref_atom_name_chars": [4, 64],
-    "msa": [32],
-    "template_restype": [32],
-    "template_distogram": [39],
-    "template_unit_vector": [3],
+    "template_pseudo_beta_coords": [3],
+    "template_frame_atom_coords": [3, 3],
 }
 
 FEATURE_CORE_DTYPES = {
@@ -409,7 +406,7 @@ FEATURE_OTHER_DTYPES = {
     "ref_charge": torch.float32,
     "ref_atom_name_chars": torch.int32,
     "ref_space_uid": torch.int32,
-    "msa": torch.int32,
+    "msa": torch.uint8,
     "has_deletion": torch.float32,
     "deletion_value": torch.float32,
     "profile": torch.float32,
@@ -417,8 +414,8 @@ FEATURE_OTHER_DTYPES = {
     "template_restype": torch.int32,
     "template_pseudo_beta_mask": torch.float32,
     "template_backbone_frame_mask": torch.float32,
-    "template_distogram": torch.float32,
-    "template_unit_vector": torch.float32,
+    "template_pseudo_beta_coords": torch.float32,
+    "template_frame_atom_coords": torch.float32,
     "msa_mask": torch.float32,
     "num_paired_seqs": torch.int32,
 }

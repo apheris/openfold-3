@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,16 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import getpass
 import json
 import logging
 import os
 import random
+import secrets
 import shutil
 import tarfile
-import tempfile
 import time
 import warnings
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -29,7 +33,7 @@ from typing import Literal, NamedTuple
 import numpy as np
 import pandas as pd
 import requests
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, PrivateAttr
 from pydantic import ConfigDict as PydanticConfigDict
 from pydantic_core import Url
 from tqdm import tqdm
@@ -37,7 +41,11 @@ from tqdm import tqdm
 from openfold3.core.config import config_utils
 from openfold3.core.data.io.sequence.msa import parse_a3m
 from openfold3.core.data.primitives.sequence.hash import get_sequence_hash
+from openfold3.core.data.primitives.structure.metadata import (
+    get_author_to_label_chain_ids,
+)
 from openfold3.core.data.resources.residues import MoleculeType
+from openfold3.core.data.tools.rscb import fetch_label_to_author_chain_ids
 from openfold3.projects.of3_all_atom.config.inference_query_format import (
     InferenceQuerySet,
 )
@@ -50,6 +58,15 @@ TQDM_BAR_FORMAT = (
 )
 
 
+class ColabFoldServerResultError(RuntimeError):
+    """Raised when a ColabFold MSA server download is missing expected outputs.
+
+    The public ColabFold server can return the wrong cached job for a ticket --
+    e.g. an unpaired MSA (no ``pair.a3m``) in response to a paired request -- which
+    otherwise surfaces as an opaque ``FileNotFoundError`` downstream (issue #269).
+    """
+
+
 class MsaServerPairingStrategy(IntEnum):
     """Enum for MSA server pairing strategy."""
 
@@ -58,6 +75,50 @@ class MsaServerPairingStrategy(IntEnum):
 
     def __str__(self) -> str:
         return self.name.lower()
+
+
+def _validate_expected_msa_files(
+    a3m_files: list[str], tar_gz_file: str, *, use_pairing: bool
+) -> None:
+    """Verify the download produced every expected a3m file (present and non-empty).
+
+    Guards against the ColabFold server returning an unexpected or incomplete result
+    (issue #269): instead of letting a later ``open()`` raise a bare
+    ``FileNotFoundError``, raise a clear error naming the expected files, the missing
+    ones, and what the downloaded tarball actually contained.
+
+    Args:
+        a3m_files: Absolute paths of the a3m files this query is expected to yield.
+        tar_gz_file: Path of the downloaded ``out.tar.gz`` (read only for diagnostics).
+        use_pairing: Whether this was a paired query (used only for the message).
+
+    Raises:
+        ColabFoldServerResultError: If any expected file is missing or empty.
+    """
+    missing: list[str] = [
+        f for f in a3m_files if not os.path.isfile(f) or os.path.getsize(f) == 0
+    ]
+    if not missing:
+        return
+
+    try:
+        with tarfile.open(tar_gz_file) as tar_gz:
+            members: list[str] = sorted(m.name for m in tar_gz.getmembers())
+    except (tarfile.TarError, OSError):
+        members = ["<missing or unreadable out.tar.gz>"]
+
+    query_kind = "paired" if use_pairing else "unpaired"
+    raise ColabFoldServerResultError(
+        f"ColabFold {query_kind} MSA query returned an unexpected or incomplete "
+        "result.\n"
+        f"  expected (non-empty): {[os.path.basename(f) for f in a3m_files]}\n"
+        f"  missing/empty:        {[os.path.basename(f) for f in missing]}\n"
+        f"  tarball contained:    {members}\n"
+        f"  download:             {tar_gz_file}\n"
+        "The MSA server likely returned the wrong cached job for this query "
+        "(e.g. an unpaired result for a paired request; see issue #269). Delete the "
+        "raw output directory and retry."
+    )
 
 
 def query_colabfold_msa_server(
@@ -71,6 +132,7 @@ def query_colabfold_msa_server(
     use_filter: bool = True,
     filter: bool | None = None,
     host_url: str = "https://api.colabfold.com",
+    raw_output_callback: Callable[[Path], None] | None = None,
 ) -> list[str] | tuple[list[str], list[str]]:
     """Submints a single query to the colabfold MSA server.
 
@@ -100,6 +162,8 @@ def query_colabfold_msa_server(
             Legacy option to enable diversity filter. Defaults to None.
         host_url (str, optional):
             host url for MSA server. Defaults to "https://api.colabfold.com".
+        raw_output_callback (Callable[[Path], None] | None, optional):
+            Called with the validated raw output directory before parsing begins.
 
     Returns:
         list[str] | tuple[list[str], list[str]]:
@@ -108,6 +172,12 @@ def query_colabfold_msa_server(
     """
 
     submission_endpoint = "ticket/pair" if use_pairing else "ticket/msa"
+
+    # Normalize the host: a pydantic Url stringifies with a trailing slash, which
+    # would produce a doubled slash (e.g. ".../com//ticket/msa") in the f-strings
+    # below. The server 301-redirects the doubled slash, and requests downgrades
+    # the POST to GET while dropping the body, yielding a misleading "invalid ID".
+    host_url = str(host_url).rstrip("/")
 
     headers = {}
     if user_agent != "":
@@ -126,8 +196,8 @@ def query_colabfold_msa_server(
             query += f">{n}\n{seq}\n"
             n += 1
 
+        error_count = 0
         while True:
-            error_count = 0
             try:
                 # https://requests.readthedocs.io/en/latest/user/advanced/#advanced
                 # "good practice to set connect timeouts to slightly larger
@@ -162,8 +232,8 @@ def query_colabfold_msa_server(
         return out
 
     def status(ID):
+        error_count = 0
         while True:
-            error_count = 0
             try:
                 res = requests.get(
                     f"{host_url}/ticket/{ID}", timeout=6.02, headers=headers
@@ -328,7 +398,13 @@ def query_colabfold_msa_server(
     # Extract a3m files
     if any(not os.path.isfile(a3m_file) for a3m_file in a3m_files):
         with tarfile.open(tar_gz_file) as tar_gz:
-            tar_gz.extractall(path)
+            tar_gz.extractall(path, filter="data")
+
+    # Validate the download produced the expected outputs before any downstream
+    # code blindly opens them (issue #269).
+    _validate_expected_msa_files(a3m_files, tar_gz_file, use_pairing=use_pairing)
+    if raw_output_callback is not None:
+        raw_output_callback(Path(path))
 
     # Process templates
     if use_templates:
@@ -378,7 +454,7 @@ def query_colabfold_msa_server(
                         continue
                     break
                 with tarfile.open(fileobj=response.raw, mode="r|gz") as tar:
-                    tar.extractall(path=TMPL_PATH)
+                    tar.extractall(path=TMPL_PATH, filter="data")
                 os.symlink("pdb70_a3m.ffindex", f"{TMPL_PATH}/pdb70_cs219.ffindex")
                 with open(f"{TMPL_PATH}/pdb70_cs219.ffdata", "w") as f:
                     f.write("")
@@ -642,6 +718,86 @@ def save_colabfold_mappings(
         )
 
 
+def remap_colabfold_template_chain_ids(
+    template_alignments: pd.DataFrame,
+    m_with_templates: set[int],
+    rep_ids: list[str],
+    rep_id_to_m: dict[str, int],
+) -> dict[str, pd.DataFrame]:
+    """Remap author chain IDs to label (``label_asym_id``) chain IDs.
+
+    ColabFold returns template IDs with author-assigned chain IDs
+    (``pdb_strand_id``), but the rest of the pipeline expects mmCIF
+    ``label_asym_id``.  This function queries the RCSB PDB API to obtain
+    the mapping and rewrites the template IDs.
+
+    Args:
+        template_alignments: Raw template alignment DataFrame from ``pdb70.m8``.
+        m_with_templates: Set of ColabFold M-indices that have template hits.
+        rep_ids: List of representative chain IDs.
+        rep_id_to_m: Mapping from representative ID to ColabFold M-index.
+
+    Returns:
+        Dictionary mapping ``rep_id`` to a DataFrame with remapped template IDs.
+    """
+    # Collect DataFrames per rep_id and accumulate unique PDB IDs
+    per_rep: dict[str, pd.DataFrame] = {}
+    unique_pdb_ids: set[str] = set()
+    for rep_id in rep_ids:
+        m_i = rep_id_to_m[rep_id]
+        if m_i not in m_with_templates:
+            continue
+        chain_alns = template_alignments[template_alignments[0] == m_i]
+        top_n = chain_alns.copy()
+        per_rep[rep_id] = top_n
+        unique_pdb_ids.update(top_n[1].str.split("_").str[0])
+
+    # Fetch label->author mappings in one API call, then invert
+    label_to_author_maps = fetch_label_to_author_chain_ids(unique_pdb_ids)
+    author_to_label_maps = {
+        entry_id: get_author_to_label_chain_ids(l2a)
+        for entry_id, l2a in label_to_author_maps.items()
+    }
+
+    # Remap chain IDs, dropping rows whose author chain ID cannot be resolved
+    for top_n in per_rep.values():
+        remapped_ids = []
+        rows_to_drop: list[int] = []
+        for idx, template_id in zip(top_n.index, top_n[1]):
+            entry_id, author_chain_id = template_id.split("_")
+
+            author_to_label = author_to_label_maps.get(entry_id, {})
+            if not author_to_label:
+                # No RCSB chain mapping at all (e.g. obsolete/removed PDB).
+                # Fall back to using the author chain ID as the label chain ID.
+                logger.warning(
+                    f"No RCSB chain mapping found for {entry_id}. "
+                    f"This entry may be obsolete. Falling back to "
+                    f"author chain ID '{author_chain_id}' as label chain ID."
+                )
+                label_chain_id = author_chain_id
+            elif author_chain_id not in author_to_label:
+                logger.warning(
+                    f"Skipping template {template_id}: author chain "
+                    f"{author_chain_id} not found in {entry_id}. "
+                    f"Available author chains: "
+                    f"{sorted(author_to_label.keys())}"
+                )
+                rows_to_drop.append(idx)
+                continue
+            else:
+                label_chain_id = author_to_label[author_chain_id][0]
+
+            remapped_ids.append(f"{entry_id}_{label_chain_id}")
+
+        if rows_to_drop:
+            top_n.drop(index=rows_to_drop, inplace=True)
+            top_n.reset_index(drop=True, inplace=True)
+        top_n[1] = remapped_ids
+
+    return per_rep
+
+
 class ColabFoldQueryRunner:
     """Class to run queries on the ColabFold MSA server.
 
@@ -655,6 +811,10 @@ class ColabFoldQueryRunner:
             formats. Elements can be "a3m" or "npz".
         user_agent (str):
             The user agent to use for the API calls.
+        use_templates (bool):
+            Whether to turn the template hits ColabFold returns alongside the main
+            MSA into per-chain template alignment files. This is the only step that
+            talks to the RCSB API, so it is skipped when templates are not used.
     """
 
     def __init__(
@@ -664,6 +824,8 @@ class ColabFoldQueryRunner:
         msa_file_format: str | list[str],
         user_agent: str,
         host_url: Url = "https://api.colabfold.com",
+        colabfold_output_dir: Path | None = None,
+        use_templates: bool = True,
     ):
         self.colabfold_mapper = colabfold_mapper
         self.output_directory = output_directory
@@ -671,6 +833,8 @@ class ColabFoldQueryRunner:
             msa_file_format if isinstance(msa_file_format, list) else [msa_file_format]
         )
         self.user_agent = user_agent
+        self.colabfold_output_dir = colabfold_output_dir
+        self.use_templates = use_templates
         self.output_directory.mkdir(parents=True, exist_ok=True)
         self.host_url = host_url
         for subdir in ["raw", "main", "paired"]:
@@ -681,10 +845,17 @@ class ColabFoldQueryRunner:
                         parents=True, exist_ok=True
                     )
 
+    def _save_raw_output(self, source: Path, relative_path: str) -> None:
+        if self.colabfold_output_dir is not None:
+            shutil.copytree(
+                source,
+                self.colabfold_output_dir / relative_path,
+                dirs_exist_ok=True,
+            )
+
     def query_format_main(self):
         """Submits queries and formats the outputs for main MSAs."""
         # Submit query for main MSAs
-        # TODO: add template alignments fetching code here by setting use_templates=True
         # TODO: replace prints with proper logging
         if len(self.colabfold_mapper.seqs) == 0:
             print("No protein sequences found for main MSA generation. Skipping...")
@@ -702,53 +873,82 @@ class ColabFoldQueryRunner:
             use_pairing=False,
             user_agent=self.user_agent,
             host_url=self.host_url,
+            raw_output_callback=lambda path: self._save_raw_output(path, "main"),
         )
 
         main_alignments_path = self.output_directory / "main"
         main_alignments_path.mkdir(parents=True, exist_ok=True)
-        template_alignments_path = self.output_directory / "template"
-        template_alignments_path.mkdir(parents=True, exist_ok=True)
 
-        template_alignments = pd.read_csv(
-            self.output_directory / "raw/main/pdb70.m8", sep="\t", header=None
-        )
-        m_with_templates = set(template_alignments[0])
-
+        # 1) Save MSA a3m/npz files
         for rep_id, aln in zip(
-            self.colabfold_mapper.rep_ids, a3m_lines_main, strict=False
+            self.colabfold_mapper.rep_ids, a3m_lines_main, strict=True
         ):
             rep_dir = main_alignments_path / str(rep_id)
-            template_rep_dir = template_alignments_path / str(rep_id)
 
-            # TODO: add code for which format to save the MSA in
-            # If save as a3m...
             if "a3m" in self.msa_file_format:
                 rep_dir.mkdir(parents=True, exist_ok=True)
                 a3m_file = rep_dir / "colabfold_main.a3m"
                 with open(a3m_file, "w") as f:
                     f.write(aln)
 
-            # If save as npz...
             if "npz" in self.msa_file_format:
                 npz_file = Path(f"{rep_dir}.npz")
                 msas = {"colabfold_main": parse_a3m(aln)}
-                msas_preparsed = {}
-                for k, v in msas.items():
-                    msas_preparsed[k] = v.to_dict()
+                msas_preparsed = {k: v.to_dict() for k, v in msas.items()}
                 np.savez_compressed(npz_file, **msas_preparsed)
 
-            # Format template alignments
-            m_i = self.colabfold_mapper.rep_id_to_m[rep_id]
-            if m_i in m_with_templates:
-                template_rep_dir.mkdir(parents=True, exist_ok=True)
-                template_alignment_file = template_rep_dir / "colabfold_template.m8"
-                template_alignment = template_alignments[template_alignments[0] == m_i]
-                template_alignment.to_csv(
-                    template_alignment_file,
-                    sep="\t",
-                    header=False,
-                    index=False,
-                )
+        # ColabFold returns pdb70.m8 template hits with every main-MSA query, whether
+        # or not templates are wanted. Only process them when they will be used: the
+        # chain-ID remap below is a network round trip to RCSB.
+        if not self.use_templates:
+            return
+
+        template_alignments_path = self.output_directory / "template"
+        template_alignments_path.mkdir(parents=True, exist_ok=True)
+
+        # 2) Read raw template alignments and collect unique PDB IDs
+        template_alignments_file = self.output_directory / "raw/main/pdb70.m8"
+        if (
+            template_alignments_file.exists()
+            and template_alignments_file.stat().st_size > 0
+        ):
+            template_alignments = pd.read_csv(
+                template_alignments_file, sep="\t", header=None
+            )
+            m_with_templates = set(template_alignments[0])
+        else:
+            # pdb70.m8 downloaded by Colabfold returned empty
+            # --> No template alignments available
+            # Create empty DataFrame with expected column structure (at least column 0)
+            # to match the structure when file is read with header=None.
+            logger.warning(
+                "Colabfold returned no templates. "
+                "Proceeding without template alignments for this batch."
+            )
+            template_alignments = pd.DataFrame()
+            m_with_templates = set()
+
+        if len(template_alignments) == 0:
+            return
+
+        # 3) Remap author chain IDs -> label chain IDs via RCSB API
+        remapped = remap_colabfold_template_chain_ids(
+            template_alignments=template_alignments,
+            m_with_templates=m_with_templates,
+            rep_ids=self.colabfold_mapper.rep_ids,
+            rep_id_to_m=self.colabfold_mapper.rep_id_to_m,
+        )
+
+        # 4) Save remapped m8 files
+        for rep_id, df in remapped.items():
+            template_rep_dir = template_alignments_path / str(rep_id)
+            template_rep_dir.mkdir(parents=True, exist_ok=True)
+            df.to_csv(
+                template_rep_dir / "colabfold_template.m8",
+                sep="\t",
+                header=False,
+                index=False,
+            )
 
     def query_format_paired(self):
         """Submits queries and formats the outputs for paired MSAs."""
@@ -777,6 +977,9 @@ class ColabFoldQueryRunner:
                 use_pairing=True,
                 user_agent=self.user_agent,
                 host_url=self.host_url,
+                raw_output_callback=lambda path, relative_path=f"paired/{complex_id}": (
+                    self._save_raw_output(path, relative_path)
+                ),
             )
 
             # TODO: process the returned MSAs - save per representative ID
@@ -800,14 +1003,6 @@ class ColabFoldQueryRunner:
                     for k, v in msas.items():
                         msas_preparsed[k] = v.to_dict()
                     np.savez_compressed(npz_file, **msas_preparsed)
-
-    def cleanup(self):
-        """Remove raw colabfold MSA directory.
-
-        If the same MSA output directory is used, this directory must be removed
-        to avoid using old MSAs for new inputs.
-        """
-        shutil.rmtree(self.output_directory / "raw", ignore_errors=True)
 
 
 def add_msa_paths_to_iqs(
@@ -844,7 +1039,7 @@ def add_msa_paths_to_iqs(
 
                 if chain.main_msa_file_paths is not None:
                     warnings.warn(
-                        f"Query {query_name} chain {chain} already has "
+                        f"Query {query_name} chain {chain.chain_ids} already has "
                         "main_msa_file_paths set. These are now overwritten "
                         "with path(s) to the ColabFold MSAs.",
                         stacklevel=2,
@@ -873,13 +1068,22 @@ def add_msa_paths_to_iqs(
 
                     if chain.paired_msa_file_paths is not None:
                         warnings.warn(
-                            f"Query {query_name} chain {chain} already has "
+                            f"Query {query_name} chain {chain.chain_ids} already has "
                             "paired_msa_file_paths set. These are now "
                             "overwritten with path(s) to the ColabFold MSAs.",
                             stacklevel=2,
                         )
                     chain.paired_msa_file_paths = [paired_msa_file_paths]
 
+                if chain.template_cif_paths is not None:
+                    warnings.warn(
+                        f"Query {query_name} chain {chain.chain_ids} already has "
+                        "template_cif_paths set. These are not overwritten with "
+                        "path(s) to the template CIF files from the "
+                        "ColabFold MSA server.",
+                        stacklevel=2,
+                    )
+                    continue
                 # Add template alignment file paths
                 template_alignment_file_path = (
                     output_directory
@@ -901,6 +1105,26 @@ def add_msa_paths_to_iqs(
     return inference_query_set
 
 
+def _default_msa_output_root() -> Path:
+    """Return the default MSA workspace parent without creating it."""
+    from openfold3.core.data.tools.utils import _get_of3_tmpdir_path
+
+    return _get_of3_tmpdir_path()
+
+
+def _default_run_directory_name() -> str:
+    """Return a readable, per-run MSA directory name."""
+    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return f"msa-{getpass.getuser()}-{timestamp}-{secrets.token_hex(4)}"
+
+
+def _workspace_contains_output(workspace: Path, output_directory: Path) -> bool:
+    """Return whether workspace cleanup would remove the output directory."""
+    workspace = workspace.resolve()
+    output_directory = output_directory.resolve()
+    return workspace == output_directory or workspace in output_directory.parents
+
+
 class MsaComputationSettings(BaseModel):
     """Settings to run ColabFold MSA server.
 
@@ -911,15 +1135,114 @@ class MsaComputationSettings(BaseModel):
     server_user_agent: str = "openfold"
     server_url: Url = Url("https://api.colabfold.com")
     save_mappings: bool = True
-    msa_output_directory: Path = Path(tempfile.gettempdir()) / "of3_colabfold_msas"
+    msa_output_directory: Path | None = None
     cleanup_msa_dir: bool = True
+    save_openfold_outputs: bool = True
+    save_colabfold_outputs: bool = True
+    colabfold_output_dir: Path | None = None
+    _run_directory_name: str = PrivateAttr(default_factory=_default_run_directory_name)
+    _saved_output_root: Path | None = PrivateAttr(default=None)
+    _workspace_root: Path | None = PrivateAttr(default=None)
+    _workspace_created: bool = PrivateAttr(default=False)
 
-    @model_validator(mode="after")
-    def create_dir(self) -> "MsaComputationSettings":
-        """Creates the output directory if it does not exist."""
-        if not self.msa_output_directory.exists():
-            self.msa_output_directory.mkdir(parents=True, exist_ok=True)
-        return self
+    @property
+    def run_directory_name(self) -> str:
+        """Return the unique directory name shared by this run's MSA records."""
+        return self._run_directory_name
+
+    @property
+    def workspace_directory(self) -> Path:
+        """Return this run's unique temporary workspace."""
+        root = self._workspace_root or _default_msa_output_root()
+        return root / self.run_directory_name
+
+    @property
+    def saved_output_directory(self) -> Path | None:
+        """Return this run's persistent MSA record directory, when configured."""
+        if self.msa_output_directory is not None:
+            return self.msa_output_directory
+        if self._saved_output_root is None:
+            return None
+        return self._saved_output_root / self.run_directory_name
+
+    @property
+    def saved_colabfold_output_directory(self) -> Path | None:
+        """Return this run's raw ColabFold record directory, when configured."""
+        if self.colabfold_output_dir is not None:
+            return self.colabfold_output_dir / self.run_directory_name
+        if self.msa_output_directory is not None:
+            return self.msa_output_directory / "raw"
+        if self._saved_output_root is not None:
+            return self._saved_output_root / "raw" / self.run_directory_name
+        return None
+
+    def validate_output_paths(self) -> None:
+        """Ensure final cleanup cannot remove either saved MSA record."""
+        saved_directories = {
+            "OpenFold MSA output directory": (
+                self.saved_output_directory if self.save_openfold_outputs else None
+            ),
+            "ColabFold output directory": (
+                self.saved_colabfold_output_directory
+                if self.save_colabfold_outputs
+                else None
+            ),
+        }
+        for label, output_directory in saved_directories.items():
+            if output_directory is not None and _workspace_contains_output(
+                self.workspace_directory, output_directory
+            ):
+                raise ValueError(
+                    f"{label} '{output_directory}' must not overlap the temporary "
+                    f"MSA workspace '{self.workspace_directory}'."
+                )
+
+        organized = saved_directories["OpenFold MSA output directory"]
+        raw = saved_directories["ColabFold output directory"]
+        if (
+            organized is not None
+            and raw is not None
+            and organized.resolve() == raw.resolve()
+        ):
+            raise ValueError(
+                "The OpenFold and ColabFold output directories must differ when "
+                "both outputs are saved."
+            )
+
+    def set_saved_output_root(self, output_directory: Path) -> None:
+        """Set the parent directory for this run's saved MSA record."""
+        previous_root = self._saved_output_root
+        self._saved_output_root = Path(output_directory)
+        try:
+            self.validate_output_paths()
+        except ValueError:
+            self._saved_output_root = previous_root
+            raise
+
+    def _set_workspace_root(self, workspace_root: Path) -> None:
+        """Set the workspace parent before the workspace is created."""
+        if self._workspace_created:
+            raise RuntimeError("Cannot change an MSA workspace after it is created")
+        previous_root = self._workspace_root
+        self._workspace_root = Path(workspace_root)
+        try:
+            self.validate_output_paths()
+        except ValueError:
+            self._workspace_root = previous_root
+            raise
+
+    def create_workspace(self) -> None:
+        """Create the temporary workspace and record ownership for cleanup."""
+        self.workspace_directory.mkdir(parents=True, exist_ok=False)
+        self._workspace_created = True
+
+    def cleanup_workspace(self) -> None:
+        """Remove the temporary workspace created by this settings instance."""
+        if not self._workspace_created:
+            return
+        with suppress(FileNotFoundError):
+            shutil.rmtree(self.workspace_directory)
+        self._workspace_created = False
 
     @classmethod
     def from_config_with_cli_override(
@@ -937,30 +1260,27 @@ class MsaComputationSettings(BaseModel):
             ValueError: If config specifies a different output directory than CLI
         """
         config_dict = config_utils.load_yaml(config_yaml) if config_yaml else dict()
-
-        if (
-            "msa_output_directory" in config_dict
-            and Path(config_dict["msa_output_directory"]) != cli_output_dir
-        ):
+        configured_output = config_dict.get("msa_output_directory")
+        if configured_output is not None and Path(configured_output) != cli_output_dir:
             raise ValueError(
                 f"Output directory mismatch: CLI argument '{cli_output_dir}' "
-                f"vs settings file '{config_dict['msa_output_directory']}'. "
-                f"Please ensure they match or omit 'msa_output_directory' "
-                "from your settings file."
+                f"vs settings file '{configured_output}'. Please ensure they match "
+                "or omit 'msa_output_directory' from your settings file."
             )
-
         config_dict = config_dict.copy()
-        config_dict["msa_output_directory"] = str(cli_output_dir)
-
-        # Disable cleanup assuming this mode is used for the run_msa_server option.
-        config_dict["cleanup_msa_dir"] = False
-
-        return cls.model_validate(config_dict)
+        config_dict["msa_output_directory"] = cli_output_dir
+        settings = cls.model_validate(config_dict)
+        # The alignment-only command must save organized files because the query JSON
+        # it writes needs paths that survive temporary-workspace cleanup.
+        settings.save_openfold_outputs = True
+        settings.set_saved_output_root(cli_output_dir)
+        return settings
 
 
 def preprocess_colabfold_msas(
     inference_query_set: InferenceQuerySet,
     compute_settings: MsaComputationSettings,
+    use_templates: bool = True,
 ) -> InferenceQuerySet:
     """Gathers sequences, runs the ColabFold MSA server queries, updates MSA paths.
 
@@ -976,6 +1296,11 @@ def preprocess_colabfold_msas(
                 The user agent to use for the API calls.
             save_mappings (bool, optional):
                 Whether to save the mappings to JSON files. Defaults to False.
+        use_templates (bool, optional):
+            Whether the run will use templates. When False, the template hits that
+            ColabFold returns are not converted into template alignment files, which
+            also skips the chain-ID remapping call to the RCSB API. Defaults to True
+            so that standalone MSA precomputation keeps producing them.
 
     Returns:
         InferenceQuerySet:
@@ -1016,10 +1341,13 @@ def preprocess_colabfold_msas(
         By default, uses the npz file paths if available, otherwise uses the a3m file
         paths.
     """
+    output_directory = compute_settings.workspace_directory
+    logger.warning(f"Using output directory: {output_directory} for ColabFold MSAs.")
+    compute_settings.validate_output_paths()
+    compute_settings.create_workspace()
+
     # Gather MSA data
     colabfold_mapper = collect_colabfold_msa_data(inference_query_set)
-    output_directory = compute_settings.msa_output_directory
-    logger.warning(f"Using output directory: {output_directory} for ColabFold MSAs.")
 
     # Save mappings to file
     if compute_settings.save_mappings:
@@ -1032,15 +1360,51 @@ def preprocess_colabfold_msas(
         msa_file_format=compute_settings.msa_file_format,
         user_agent=compute_settings.server_user_agent,
         host_url=compute_settings.server_url,
+        colabfold_output_dir=(
+            compute_settings.saved_colabfold_output_directory
+            if compute_settings.save_colabfold_outputs
+            and compute_settings.saved_colabfold_output_directory is not None
+            else None
+        ),
+        use_templates=use_templates,
     )
     colabfold_query_runner.query_format_main()
     colabfold_query_runner.query_format_paired()
+
+    # Save OpenFold-formatted outputs after processing is complete.
+    msa_path_directory = output_directory
+    if (
+        compute_settings.save_openfold_outputs
+        and compute_settings.saved_output_directory is not None
+    ):
+        saved_output_directory = compute_settings.saved_output_directory
+        explicit_output_directory = compute_settings.msa_output_directory is not None
+        saved_output_directory.mkdir(parents=True, exist_ok=explicit_output_directory)
+        try:
+            directory_names = ["main", "paired", "template"]
+            if not explicit_output_directory:
+                directory_names.append("mappings")
+            for directory_name in directory_names:
+                source = output_directory / directory_name
+                if source.exists():
+                    shutil.copytree(
+                        source,
+                        saved_output_directory / directory_name,
+                        dirs_exist_ok=explicit_output_directory,
+                    )
+            if explicit_output_directory and compute_settings.save_mappings:
+                save_colabfold_mappings(colabfold_mapper, saved_output_directory)
+        except BaseException:
+            if not explicit_output_directory:
+                shutil.rmtree(saved_output_directory, ignore_errors=True)
+            raise
+        msa_path_directory = saved_output_directory
 
     # Add paths to the IQS
     inference_query_set = add_msa_paths_to_iqs(
         inference_query_set=inference_query_set,
         colabfold_mapper=colabfold_mapper,
-        output_directory=output_directory,
+        output_directory=msa_path_directory,
     )
 
     return inference_query_set
@@ -1050,13 +1414,30 @@ def augment_main_msa_with_query_sequence(
     inference_query_set: InferenceQuerySet,
     compute_settings: MsaComputationSettings,
 ) -> InferenceQuerySet:
-    output_directory = compute_settings.msa_output_directory
+    compute_settings.validate_output_paths()
+    saved_output_directory = compute_settings.saved_output_directory
+    if compute_settings.save_openfold_outputs and saved_output_directory is not None:
+        save_to_output = True
+        output_directory = saved_output_directory
+    else:
+        save_to_output = False
+        output_directory = compute_settings.workspace_directory
+    output_ready = False
     for query_name, query in inference_query_set.queries.items():
         for chain in query.chains:
             if (
                 chain.molecule_type == MoleculeType.PROTEIN
                 or chain.molecule_type == MoleculeType.RNA
             ) and chain.main_msa_file_paths is None:
+                if not output_ready:
+                    if save_to_output:
+                        output_directory.mkdir(
+                            parents=True,
+                            exist_ok=compute_settings.msa_output_directory is not None,
+                        )
+                    else:
+                        compute_settings.create_workspace()
+                    output_ready = True
                 dummy_rep_dir = (
                     output_directory / "dummy" / get_sequence_hash(chain.sequence)
                 )

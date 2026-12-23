@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 Parsers for template alignments.
 """
 
+import logging
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -28,6 +29,8 @@ import pandas as pd
 from openfold3.core.data.io.sequence.fasta import parse_fasta
 from openfold3.core.data.resources.residues import MoleculeType
 from openfold3.core.data.tools.kalign import run_kalign
+
+logger = logging.getLogger(__name__)
 
 """
 Updates compared to the old OpenFold version:
@@ -78,8 +81,6 @@ class TemplateHit(NamedTuple):
             Number of
         hit_sequence (str):
             The PDB ID of the hit.
-        indices_hit (str):
-            The PDB ID of the hit.
         e_value (str):
             The PDB ID of the hit.
     """
@@ -88,7 +89,6 @@ class TemplateHit(NamedTuple):
     name: str
     aligned_cols: int
     hit_sequence: str
-    indices_hit: list[int]
     e_value: float | None
 
 
@@ -267,7 +267,7 @@ def convert_stockholm_to_a3m(
         query_non_gaps = [res != "-" for res in query_sequence]
     for seqname, sto_sequence in sequences.items():
         # Dots are optional in a3m format and are commonly removed.
-        out_sequence = sto_sequence.replace(".", "")
+        out_sequence = sto_sequence.replace(".", "-")
         if remove_first_row_gaps:
             out_sequence = "".join(
                 _convert_sto_seq_to_a3m(query_non_gaps, out_sequence)
@@ -309,7 +309,6 @@ def parse_hmmsearch_a3m(a3m_string: str) -> dict[int, TemplateHit]:
 
         # Aligned columns are only the match states
         aligned_cols = sum([r.isupper() and r != "-" for r in hit_sequence])
-        indices_hit = _get_indices(hit_sequence, start=metadata.start)
 
         # Embed in TempateHit dataclass
         hits[i] = TemplateHit(
@@ -318,7 +317,6 @@ def parse_hmmsearch_a3m(a3m_string: str) -> dict[int, TemplateHit]:
             aligned_cols=aligned_cols,
             e_value=0,
             hit_sequence=hit_sequence.upper(),
-            indices_hit=indices_hit,
         )
 
     return hits
@@ -356,20 +354,22 @@ class TemplateData(NamedTuple):
             Query ID for the query or PDB entry ID for the other template rows.
         chain_id (str):
             Chain ID of the chain. Uses label_asym_id for templates.
-        query_ids_hit (np.ndarray):
-            Residue indices of the query sequence aligned to the template sequence.
-            1-based.
-        template_ids_hit (np.ndarray):
-            Residue indices of the template sequence aligned to the query sequence.
-            1-based. -1 for template positions aligned to gaps in the query.
-        sequence_identity (float):
+        query_aln_pos (np.ndarray):
+            One entry per alignment column: the 1-based residue index in the query
+            sequence, or -1 in columns where the query has a gap.
+        aln_pos (np.ndarray):
+            One entry per alignment column: the 1-based residue index in the template
+            sequence, or -1 in columns where the template has a gap.
+        seq_id (float):
             Sequence identity of the template hit with respect to the query sequence.
             Calculated as the number of identical residues in the alignment divided by
             the number of query residues in the alignment.
         q_cov (float | None):
             Coverage of the full query sequence in the template alignment.
-        template_sequence (str | None):
+        seq (str | None):
             The ungapped template sequence.
+        cif_path (Path | None):
+            Original CIF file path for CIF-direct mode.
     """
 
     index: int
@@ -380,6 +380,32 @@ class TemplateData(NamedTuple):
     seq_id: float
     q_cov: float | None
     seq: str | None
+    cif_path: Path | None = None
+
+    def build_residue_idx_map(self) -> np.ndarray:
+        """Builds the query-to-template residue index map for a template cache entry.
+
+        `query_aln_pos` and `aln_pos` hold one residue index per alignment column:
+        `query_aln_pos` is -1 in columns where the query has a gap, and `aln_pos` is -1
+        in columns where the template has a gap. The template cache contract (see
+        `map_token_pos_to_template_residues`) is one row per aligned residue *pair*, so
+        those gapped columns are dropped here. Keeping them makes the number of selected
+        template residues disagree with the number of aligned query tokens downstream,
+        which silently discards the template.
+
+        Returns:
+            np.ndarray:
+                An n_aligned_pairs-by-2 array with the 1-based global residue indices of
+                the query (1st col) and the template (2nd col).
+        """
+        idx_map = np.concatenate(
+            [
+                self.query_aln_pos[:, np.newaxis],
+                self.aln_pos[:, np.newaxis],
+            ],
+            axis=1,
+        )
+        return idx_map[(idx_map >= 0).all(axis=1)]
 
 
 def calculate_ids_hit(
@@ -407,8 +433,8 @@ def calculate_ids_hit(
     """
 
     # 1. Create boolean masks to identify non-gaps
-    q_is_residue = q != "-"
-    t_is_residue = t != "-"
+    q_is_residue = ~np.isin(q, ["-", "."])
+    t_is_residue = ~np.isin(t, ["-", "."])
 
     # 2. Create a mask to identify columns that should be kept
     columns_to_keep = q_is_residue | t_is_residue
@@ -634,14 +660,13 @@ class StoParser(TemplateParser):
                 query_start_idx=query_start_idx,
             )
         else:
-            all_sequences = f">query\n{query_seq_str}\n"
+            seq_list = [query_seq_str]
             for _, row in headers.iterrows():
                 full_id = f"{row['id']}/{row['start']}-{row['end']}"
                 ungapped_seq = aln_row_map[full_id].replace(".", "").replace("-", "")
-                all_sequences += f">{full_id}\n{ungapped_seq}\n"
+                seq_list.append(ungapped_seq)
 
-            realigned_str = run_kalign(all_sequences)
-            alignments, _ = parse_fasta(realigned_str)
+            alignments = run_kalign(seq_list)
 
             return self._process_alignment_hits(
                 query_seq_str=query_seq_str,
@@ -724,15 +749,14 @@ class A3mParser(TemplateParser):
         else:
             # Realign with kalign if:
             # - Query is not first, OR
-            # - Realign is explicitly requested, OR
+            # - Realign is explicitly requested, O
             # - Headers lack coordinate information
-            all_sequences = f">query\n{query_seq_str}\n"
-            for header, seq in zip(headers_raw, alignments, strict=True):
+            seq_list = [query_seq_str]
+            for seq in alignments:
                 ungapped_seq = "".join(c for c in seq if c.isupper())
-                all_sequences += f">{header}\n{ungapped_seq}\n"
+                seq_list.append(ungapped_seq)
 
-            realigned_str = run_kalign(all_sequences)
-            realigned_alignments, _ = parse_fasta(realigned_str)
+            realigned_alignments = run_kalign(seq_list)
 
             return self._process_alignment_hits(
                 query_seq_str=query_seq_str,
@@ -771,7 +795,8 @@ class M8Parser(TemplateParser):
         elif len(alignment_source.columns) == 13:
             alignment_source.columns = columns + ["cigar"]
 
-        df = alignment_source.sort_values("e_value", ignore_index=True)
+        # Stable, so hits with equal e-values keep the order they have in the file
+        df = alignment_source.sort_values("e_value", ignore_index=True, kind="stable")
         if self.max_sequences is None:
             max_sequences = len(df)
         else:
@@ -807,7 +832,206 @@ class M8Parser(TemplateParser):
         return templates
 
 
-TEMPLATE_PARSER_REGISTRY = {".a3m": A3mParser, ".sto": StoParser, ".m8": M8Parser}
+class CifDirectParser(TemplateParser):
+    """Parses templates directly from CIF files without pre-computed alignments.
+
+    For multi-chain CIF files, automatically selects the chain with the best
+    alignment to the query sequence (highest seq_identity × coverage).
+
+    This parser is designed for stateless inference environments (e.g., NIM)
+    where users provide CIF files directly without external alignment servers.
+    """
+
+    def __init__(
+        self,
+        max_sequences: int,
+        min_score_threshold: float = 0.1,
+    ):
+        """Initialize CifDirectParser.
+
+        Args:
+            max_sequences: Maximum number of templates to parse (not used for
+                single CIF parsing, but kept for interface compatibility)
+            min_score_threshold: Minimum seq_id × coverage score to consider
+                a chain as a valid template candidate
+        """
+        super().__init__(max_sequences)
+        self.min_score_threshold = min_score_threshold
+        logger.info(
+            "CifDirectParser initialized with "
+            f"min_score_threshold={min_score_threshold}"
+        )
+
+    def _process_chain(
+        self,
+        chain_id: str,
+        chain_seq: str,
+        query_seq_str: str,
+        entry_id: str,
+    ) -> dict | None:
+        if not chain_seq or len(chain_seq) == 0:
+            return None
+
+        try:
+            alignments = run_kalign([query_seq_str, chain_seq])
+
+            if not alignments or len(alignments) < 2:
+                logger.debug(
+                    f"Chain {chain_id} from {entry_id}: kalign returned "
+                    f"{len(alignments) if alignments else 0} sequences (expected 2)"
+                )
+                return None
+
+            query_aln_seq = alignments[0]
+            template_aln_seq = alignments[1]
+
+            if not query_aln_seq or not template_aln_seq:
+                logger.debug(
+                    f"Chain {chain_id} from {entry_id}: empty alignment sequences"
+                )
+                return None
+
+            query_aln_arr = np.fromiter(
+                query_aln_seq, dtype="<U1", count=len(query_aln_seq)
+            )
+            template_aln_arr = np.fromiter(
+                template_aln_seq, dtype="<U1", count=len(template_aln_seq)
+            )
+
+            seq_id, q_cov = self.compute_sequence_identity_and_coverage(
+                query_aln_arr, template_aln_arr, query_seq_str
+            )
+
+            score = seq_id * q_cov
+
+            if score < self.min_score_threshold:
+                logger.debug(
+                    f"Chain {chain_id} from {entry_id}: score {score:.3f} "
+                    f"< threshold {self.min_score_threshold:.3f}, skipping"
+                )
+                return None
+
+            query_ids_hit, template_ids_hit = calculate_ids_hit(
+                q=query_aln_arr,
+                t=template_aln_arr,
+                query_start=1,
+                template_start=1,
+            )
+
+            return {
+                "chain_id": chain_id,
+                "score": score,
+                "seq_id": seq_id,
+                "q_cov": q_cov,
+                "query_aln_pos": query_ids_hit,
+                "template_aln_pos": template_ids_hit,
+                "template_seq": chain_seq,
+            }
+
+        except Exception as e:
+            import traceback
+
+            logger.warning(
+                f"Failed to align chain {chain_id} from {entry_id}: "
+                f"{e}\n{traceback.format_exc()}"
+            )
+            return None
+
+    def __call__(
+        self,
+        cif_file_path: Path,
+        query_seq_str: str,
+        chain_id_seq_map: dict[str, str],
+        entry_id: str | None = None,
+        specified_chain_id: str | None = None,
+    ) -> dict[int, TemplateData]:
+        """Parse a CIF file and select the best matching chain.
+
+        Args:
+            cif_file_path: Path to the CIF file
+            query_seq_str: Query sequence to align against
+            chain_id_seq_map: Mapping of chain IDs to their sequences
+                (extracted from CIF metadata)
+            entry_id: Optional entry ID (defaults to filename stem)
+            specified_chain_id: Optional specific chain ID to use.
+                If provided, only this chain will be aligned and used.
+                If None, performs automatic chain selection from all chains.
+
+        Returns:
+            Dictionary with single entry (index 0) containing TemplateData
+            for the best matching chain, or empty dict if no valid chains found
+        """
+        if entry_id is None:
+            entry_id = cif_file_path.stem
+
+        candidate_chains = []
+
+        if specified_chain_id is not None:
+            logger.info(
+                f"CIF Direct: Processing {entry_id}, using specified chain "
+                f"{specified_chain_id} (skipping other chains)"
+            )
+            if specified_chain_id in chain_id_seq_map:
+                chain_result = self._process_chain(
+                    specified_chain_id,
+                    chain_id_seq_map[specified_chain_id],
+                    query_seq_str,
+                    entry_id,
+                )
+                if chain_result is not None:
+                    candidate_chains.append(chain_result)
+        else:
+            logger.info(
+                f"CIF Direct: Processing {entry_id} with {len(chain_id_seq_map)} chains"
+                " (automatic selection)"
+            )
+            for chain_id, chain_seq in chain_id_seq_map.items():
+                chain_result = self._process_chain(
+                    chain_id,
+                    chain_seq,
+                    query_seq_str,
+                    entry_id,
+                )
+                if chain_result is not None:
+                    candidate_chains.append(chain_result)
+
+        if not candidate_chains:
+            if specified_chain_id is not None:
+                logger.warning(
+                    f"CIF Direct: Specified chain {specified_chain_id} not found or "
+                    f"failed alignment in {entry_id}"
+                )
+            else:
+                logger.info(f"CIF Direct: No valid chains found in {entry_id}")
+            return {}
+
+        best_chain = max(candidate_chains, key=lambda x: x["score"])
+
+        logger.info(
+            f"CIF Direct: Selected chain {best_chain['chain_id']} from {entry_id}"
+            f" (seq_id={best_chain['seq_id']:.3f}, q_cov={best_chain['q_cov']:.3f})"
+        )
+
+        template_data = TemplateData(
+            index=0,
+            entry_id=entry_id,
+            chain_id=best_chain["chain_id"],
+            query_aln_pos=best_chain["query_aln_pos"],
+            aln_pos=best_chain["template_aln_pos"],
+            seq_id=best_chain["seq_id"],
+            q_cov=best_chain["q_cov"],
+            seq=best_chain["template_seq"],
+        )
+
+        return {0: template_data}
+
+
+TEMPLATE_PARSER_REGISTRY = {
+    ".a3m": A3mParser,
+    ".sto": StoParser,
+    ".m8": M8Parser,
+    ".cif": CifDirectParser,
+}
 
 
 def parse_template_alignment(

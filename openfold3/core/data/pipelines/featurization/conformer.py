@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -26,7 +26,7 @@ from openfold3.core.data.primitives.quality_control.logging_utils import (
     log_runtime_memory,
 )
 from openfold3.core.data.primitives.structure.component import PERIODIC_TABLE
-from openfold3.core.model.structure.diffusion_module import centre_random_augmentation
+from openfold3.core.model.structure.augmentation import centre_random_augmentation
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 def featurize_reference_conformers_of3(
     processed_ref_mol_list: list[ProcessedReferenceMolecule],
     add_ref_space_uid_to_perm: bool = True,
+    generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
     """AF3 pipeline for creating reference conformer features.
 
@@ -56,6 +57,8 @@ def featurize_reference_conformers_of3(
         add_ref_space_uid_to_perm (bool):
             Whether to add the ref_space_uid_to_perm mapping to the features. This is
             only required in training.
+        generator (torch.Generator | None):
+            RNG source for the rotation & translation; ambient torch RNG by default.
 
     Returns:
         dict[str, torch.Tensor]:
@@ -107,7 +110,9 @@ def featurize_reference_conformers_of3(
             # Intermediate reference coordinates (without random rotation & translation)
             coords = conf.GetAtomPosition(atom.GetIdx())
             mol_ref_mask.append(int(atom.GetBoolProp("annot_used_atom_mask")))
-            mol_ref_pos.append(coords)
+            # Avoid passing RDKit Point3D objects directly into torch.tensor(),
+            # which can segfault in some RDKit/PyTorch builds.
+            mol_ref_pos.append((coords.x, coords.y, coords.z))
 
             # Atom elements (0-indexed)
             element_symbol = atom.GetSymbol()
@@ -136,9 +141,17 @@ def featurize_reference_conformers_of3(
         mol_ref_mask = torch.tensor(mol_ref_mask, dtype=torch.int32)
         mol_ref_pos = torch.tensor(mol_ref_pos, dtype=torch.float32)
 
+        # Convert NaN ref_pos coordinates to 0
+        assert not torch.any(torch.isnan(mol_ref_pos[mol_ref_mask == 1])), (
+            "Valid atoms (mask=1) have NaN coordinates"
+        )
+        mol_ref_pos[mol_ref_mask == 0] = 0.0
+
         if torch.any(mol_ref_mask):
             # Apply random translation & rotation to reference coordinates
-            final_ref_pos = centre_random_augmentation(mol_ref_pos, mol_ref_mask)
+            final_ref_pos = centre_random_augmentation(
+                mol_ref_pos, mol_ref_mask, generator=generator
+            )
 
             ref_pos.append(final_ref_pos)
             ref_mask.append(mol_ref_mask)

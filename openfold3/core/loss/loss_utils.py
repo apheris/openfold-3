@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -148,8 +148,8 @@ def compute_renamed_ground_truth(
 
 
 def loss_masked_batch_mean(
-    loss: torch.tensor,
-    weight: torch.tensor,
+    loss: torch.Tensor,
+    weight: torch.Tensor,
     apply_weight: bool,
     eps: float = 1e-10,
 ) -> torch.Tensor:
@@ -175,4 +175,4 @@ def loss_masked_batch_mean(
     if apply_weight:
         loss = loss * weight
 
-    return torch.sum(loss * mask) / (torch.sum(mask) + eps)
+    return torch.sum(loss * mask) / (torch.sum(mask, dtype=torch.float32) + eps)

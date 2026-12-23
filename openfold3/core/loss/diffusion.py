@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,6 +24,7 @@ import torch
 from openfold3.core.loss.loss_utils import loss_masked_batch_mean
 from openfold3.core.utils.atomize_utils import broadcast_token_feat_to_atoms
 from openfold3.core.utils.checkpointing import checkpoint_section
+from openfold3.core.utils.device_utils import autocast_device_type
 
 logger = logging.getLogger(__name__)
 
@@ -53,18 +55,13 @@ def weighted_rigid_align(
     """
     atom_mask_gt = atom_mask_gt.bool()
 
-    # Mean-centre positions
-    w_mean = torch.sum(w * atom_mask_gt, dim=-1, keepdim=True) / (
-        torch.sum(atom_mask_gt, dim=-1, keepdim=True) + eps
+    # Mean-centre positions. The atom-count normaliser cancels between the
+    # weighted-position mean and the weight mean, so divide the sums directly.
+    w_sum = torch.sum(w * atom_mask_gt, dim=-1, keepdim=True)
+    mu = torch.sum(x * w[..., None] * atom_mask_gt[..., None], dim=-2) / (w_sum + eps)
+    mu_gt = torch.sum(x_gt * w[..., None] * atom_mask_gt[..., None], dim=-2) / (
+        w_sum + eps
     )
-    wx_mean = torch.sum(x * w[..., None] * atom_mask_gt[..., None], dim=-2) / (
-        torch.sum(atom_mask_gt, dim=-1, keepdim=True) + eps
-    )
-    wx_gt_mean = torch.sum(x_gt * w[..., None] * atom_mask_gt[..., None], dim=-2) / (
-        torch.sum(atom_mask_gt, dim=-1, keepdim=True) + eps
-    )
-    mu = wx_mean / w_mean
-    mu_gt = wx_gt_mean / w_mean
     x = x - mu[..., None, :]
     x_gt = x_gt - mu_gt[..., None, :]
 
@@ -75,7 +72,7 @@ def weighted_rigid_align(
 
     # SVD (cast to float because doesn't work with bf16/fp16)
     dtype = x.dtype
-    with torch.amp.autocast("cuda", dtype=torch.float32):
+    with torch.amp.autocast(autocast_device_type(H), dtype=torch.float32):
         try:
             U, _, V = torch.linalg.svd(H)
             dets = torch.linalg.det(U @ V)
@@ -203,7 +200,6 @@ def bond_loss(x: torch.Tensor, batch: dict, eps: float) -> torch.Tensor:
     )
 
     # Construct polymer-ligand per-token bond mask
-    # TODO: double check this
     # [*, N_token, N_token]
     is_polymer = batch["is_protein"] + batch["is_dna"] + batch["is_rna"]
     bond_mask = batch["token_bonds"] * (
@@ -230,8 +226,138 @@ def bond_loss(x: torch.Tensor, batch: dict, eps: float) -> torch.Tensor:
     mask = (bond_mask * (atom_mask_gt[..., None] * atom_mask_gt[..., None, :])).bool()
 
     loss = torch.sum((dx - dx_gt) ** 2 * mask, dim=(-1, -2)) / (
-        torch.sum(mask, dim=(-1, -2)) + eps
+        torch.sum(mask, dim=(-1, -2), dtype=torch.float32) + eps
     )
+
+    return loss
+
+
+def bond_loss_sparse(x: torch.Tensor, batch: dict, eps: float) -> torch.Tensor:
+    """
+    Implements AF3 Equation 5. Avoids the creation of the full pairwise distance matrix.
+    Args:
+        x:
+            [*, N_atom, 3] Atom positions
+        batch:
+            Feature dictionary
+        eps:
+            Small constant for stability
+    Returns:
+        [*] Auxiliary loss for bonded ligands
+    """
+    x_orig = x
+    batch_dims = x.shape[:-2]
+
+    def flatten_batch_dims(tensor):
+        if not batch_dims:
+            return tensor
+        return tensor.reshape(-1, *tensor.shape[len(batch_dims) :])
+
+    def expand_sample_dim(t: torch.tensor) -> torch.tensor:
+        """Expand a tensor's singleton sample dim to match batch_dims.
+        All batch tensors already have a singleton sample dim at position 1.
+
+        Args:
+            t: Tensor of shape [bs, 1, *feat]
+
+        Returns:
+            Tensor of shape [bs, N_sample, *feat]
+        """
+        feat_dims = t.shape[2:]
+        t = t.expand(*batch_dims, *((-1,) * len(feat_dims)))
+        return t
+
+    # Flatten all tensors to have a single batch dimension.
+    # expand_sample_dim tiles the singleton to N_sample, then flatten collapses.
+    # x: [bs, N_sample, N_atom, 3] -> [bs*N_sample, N_atom, 3]
+    x = flatten_batch_dims(x)
+    # x_gt: [bs, 1, N_atom, 3] -> [bs, N_sample, N_atom, 3] -> [bs*N_sample, N_atom, 3]
+    x_gt = flatten_batch_dims(
+        expand_sample_dim(batch["ground_truth"]["atom_positions"])
+    )
+    # atom_mask_gt: [bs, 1, N_atom] -> [bs, N_sample, N_atom] -> [bs*N_sample, N_atom]
+    atom_mask_gt = flatten_batch_dims(
+        expand_sample_dim(batch["ground_truth"]["atom_resolved_mask"])
+    )
+
+    # Construct polymer-ligand per-token bond mask
+    # [bs, 1, N_token, N_token]
+    is_polymer = batch["is_protein"] + batch["is_dna"] + batch["is_rna"]
+    token_bond_mask = batch["token_bonds"] * (
+        is_polymer[..., None, :] * batch["is_ligand"][..., None]
+    )
+
+    # Broadcast token-level bond mask to atom-level
+    # [bs, 1, N_atom, N_atom]
+    atom_bond_mask = broadcast_token_feat_to_atoms(
+        token_mask=batch["token_mask"],
+        num_atoms_per_token=batch["num_atoms_per_token"],
+        token_feat=token_bond_mask,
+        token_dim=-2,
+    )
+    atom_bond_mask = broadcast_token_feat_to_atoms(
+        token_mask=batch["token_mask"],
+        num_atoms_per_token=batch["num_atoms_per_token"],
+        token_feat=atom_bond_mask.transpose(-1, -2),
+        token_dim=-2,
+    )
+    atom_bond_mask = atom_bond_mask.transpose(-1, -2)
+
+    # atom_bond_mask: [bs, 1, N_atom, N_atom] -> [bs, N_sample, N_atom, N_atom]
+    #                 -> [bs*N_sample, N_atom, N_atom]
+    atom_bond_mask = flatten_batch_dims(expand_sample_dim(atom_bond_mask))
+
+    # Combine bond mask with atom resolved mask
+    # atom_bond_mask:            [bs*N_sample, N_atom, N_atom]
+    # atom_mask_gt[..., None]:   [bs*N_sample, N_atom, 1]
+    # atom_mask_gt[..., None,:]: [bs*N_sample, 1, N_atom]
+    # -> mask:                   [bs*N_sample, N_atom, N_atom]
+    mask = (
+        atom_bond_mask * (atom_mask_gt[..., None] * atom_mask_gt[..., None, :])
+    ).bool()
+
+    # Find the indices of the valid bonds
+    # bond_indices will be a tensor of shape [num_bonds, 3]
+    # with columns [flat_batch_idx, atom_idx_i, atom_idx_j]
+    bond_indices = torch.nonzero(mask, as_tuple=False)
+
+    # Handle the case where there are no valid bonds
+    if bond_indices.shape[0] == 0:
+        # Add a zero-valued sum of x so that x remains part of the computation graph
+        # Since this loss never runs without other diffusion losses enabled it's
+        # not strictly necessary to do this.
+        zero_loss = torch.zeros(batch_dims, device=x.device, dtype=x.dtype)
+        return zero_loss + (x_orig.sum() * 0.0)
+
+    flat_batch_indices, atom_indices_i, atom_indices_j = bond_indices.unbind(-1)
+
+    # Use the sparse indices to gather the coordinates of bonded atoms
+    # [num_bonds, 3]
+    x_i = x[flat_batch_indices, atom_indices_i]
+    x_j = x[flat_batch_indices, atom_indices_j]
+    x_gt_i = x_gt[flat_batch_indices, atom_indices_i]
+    x_gt_j = x_gt[flat_batch_indices, atom_indices_j]
+
+    # Compute pairwise distances
+    dx = torch.sqrt(eps + torch.sum((x_i - x_j) ** 2, dim=-1))
+    dx_gt = torch.sqrt(eps + torch.sum((x_gt_i - x_gt_j) ** 2, dim=-1))
+
+    squared_error = (dx - dx_gt) ** 2
+
+    # Sum the errors per sample
+    flat_batch_size = x.shape[0]
+    sum_sq_err_per_sample = torch.zeros(flat_batch_size, device=x.device, dtype=x.dtype)
+    sum_sq_err_per_sample.scatter_add_(0, flat_batch_indices, squared_error)
+
+    # Count the number of bonds per sample
+    bonds_per_sample = torch.bincount(flat_batch_indices, minlength=flat_batch_size)
+
+    # Compute the final polymer-ligand bond loss
+    loss = sum_sq_err_per_sample / (bonds_per_sample + eps)
+
+    # Reshape loss back to original batch dims [B, N_sample]
+    if batch_dims:
+        loss = loss.view(batch_dims)
 
     return loss
 
@@ -299,11 +425,11 @@ def smooth_lddt_loss(
 
     mask = (mask * (loss_atom_mask[..., None] * loss_atom_mask[..., None, :])).bool()
 
-    ce_mean = torch.sum(c * e * mask, dim=(-1, -2)) / (
-        torch.sum(mask, dim=(-1, -2)) + eps
+    # The atom-pair-count normaliser cancels between ce_mean and c_mean, so take
+    # the ratio of the masked sums directly.
+    lddt = torch.sum(c * e * mask, dim=(-1, -2)) / (
+        torch.sum(c * mask, dim=(-1, -2)) + eps
     )
-    c_mean = torch.sum(c * mask, dim=(-1, -2)) / (torch.sum(mask, dim=(-1, -2)) + eps)
-    lddt = ce_mean / (c_mean + eps)
 
     return 1 - lddt
 
@@ -350,6 +476,7 @@ def diffusion_loss(
     ligand_weight: float = 10.0,
     eps: float = 1e-8,
     chunk_size: int | None = None,
+    use_sparse_loss: bool | None = False,
     **kwargs,
 ) -> [torch.Tensor, dict]:
     """
@@ -375,6 +502,8 @@ def diffusion_loss(
         chunk_size:
             Chunk size over sample dimension for large loss computation
             for smooth lddt and bond loss. Defaults to no chunking.
+        use_sparse_loss:
+            Whether to use sparse loss. Currently only implemented for bond_loss.
     Returns:
         mean_loss:
             Diffusion loss
@@ -411,9 +540,10 @@ def diffusion_loss(
 
     l_bond = 0.0
     l_smooth_lddt = 0.0
+    bond_loss_fn = bond_loss if not use_sparse_loss else bond_loss_sparse
     if chunk_size is None:
         if bond_weight.any():
-            l_bond = bond_loss(x=x, batch=batch, eps=eps)
+            l_bond = bond_loss_fn(x=x, batch=batch, eps=eps)
             loss_breakdown["bond"] = l_bond.detach().clone().mean(dim=-1)
 
         if smooth_lddt_weight.any():
@@ -426,7 +556,7 @@ def diffusion_loss(
     else:
         if bond_weight.any():
             l_bond = run_low_mem_loss_fn(
-                loss_fn=bond_loss,
+                loss_fn=bond_loss_fn,
                 x=x,
                 kwargs={"batch": batch, "eps": eps},
                 chunk_size=chunk_size,

@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -25,12 +25,15 @@ import openfold3.core.config.default_linear_init_config as lin_init
 from openfold3.core.model.layers.diffusion_transformer import DiffusionTransformer
 from openfold3.core.model.primitives import LayerNorm, Linear
 from openfold3.core.utils.atom_attention_block_utils import (
+    convert_pair_rep_to_blocks,
     convert_single_rep_to_blocks,
-    convert_trunk_pair_rep_to_blocks,
 )
 from openfold3.core.utils.atomize_utils import (
     aggregate_atom_feat_to_tokens,
+    aggregate_atom_feat_to_tokens_segmented,
     broadcast_token_feat_to_atoms,
+    broadcast_token_feat_to_atoms_by_index,
+    segmented_reduce_supported,
 )
 from openfold3.core.utils.checkpointing import checkpoint_section
 
@@ -139,7 +142,10 @@ class RefAtomFeatureEmbedder(nn.Module):
             atom_mask=batch["atom_mask"],
         )
         v_l, v_m, _ = convert_single_rep_to_blocks(
-            ql=batch["ref_space_uid"].unsqueeze(-1), n_query=n_query, n_key=n_key
+            ql=batch["ref_space_uid"].unsqueeze(-1),
+            n_query=n_query,
+            n_key=n_key,
+            atom_mask=batch["atom_mask"],
         )
 
         # dlm: [*, N_blocks, N_query, N_key, 3]
@@ -193,6 +199,35 @@ class NoisyPositionEmbedder(nn.Module):
         self.linear_z = Linear(c_z, c_atom_pair, **linear_init_params.linear_z)
         self.linear_r = Linear(3, c_atom, **linear_init_params.linear_r)
 
+    def project_atom_pair_term(
+        self,
+        batch: TensorDict,
+        zij_trunk: torch.Tensor,
+        n_query: int,
+        n_key: int,
+    ) -> torch.Tensor:
+        """Project the trunk pair representation into blocked atom-pair conditioning.
+
+        Depends only on the trunk pair and the fixed atom/token layout, so
+        inference computes it once per diffusion rollout instead of every step.
+
+        Args:
+            batch:
+                Input feature dictionary
+            zij_trunk:
+                [*, N_token, N_token, c_z] Trunk pair representation
+            n_query:
+                Number of queries (block height)
+            n_key:
+                Number of keys (block width)
+        Returns:
+            [*, N_blocks, N_query, N_key, c_atom_pair] Blocked pair conditioning
+        """
+        zij_trunk = self.linear_z(self.layer_norm_z(zij_trunk))
+        return convert_pair_rep_to_blocks(
+            batch=batch, zij_trunk=zij_trunk, n_query=n_query, n_key=n_key
+        )
+
     def forward(
         self,
         batch: TensorDict,
@@ -203,6 +238,7 @@ class NoisyPositionEmbedder(nn.Module):
         rl: torch.Tensor,
         n_query: int,
         n_key: int,
+        atom_pair_term: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -248,11 +284,14 @@ class NoisyPositionEmbedder(nn.Module):
         cl = cl + si_trunk
 
         # Broadcast trunk pair representation into atom pair conditioning
-        zij_trunk = self.linear_z(self.layer_norm_z(zij_trunk))
-        zij_trunk = convert_trunk_pair_rep_to_blocks(
-            batch=batch, zij_trunk=zij_trunk, n_query=n_query, n_key=n_key
-        )
-        plm = plm + zij_trunk
+        if atom_pair_term is None:
+            atom_pair_term = self.project_atom_pair_term(
+                batch=batch,
+                zij_trunk=zij_trunk,
+                n_query=n_query,
+                n_key=n_key,
+            )
+        plm = plm + atom_pair_term
 
         # Add noisy coordinate projection
         # [*, N_atom, c_atom]
@@ -279,7 +318,6 @@ class AtomAttentionEncoder(nn.Module):
         n_transition: int,
         n_query: int,
         n_key: int,
-        use_ada_layer_norm: bool,
         c_s: int | None = None,
         c_z: int | None = None,
         blocks_per_ckpt: int | None = None,
@@ -312,8 +350,6 @@ class AtomAttentionEncoder(nn.Module):
                 Number of queries (block height)
             n_key:
                 Number of keys (block width)
-            use_ada_layer_norm:
-                Whether to apply AdaLN-Zero conditioning
             c_s:
                 Single representation channel dimension (optional)
             c_z:
@@ -379,7 +415,6 @@ class AtomAttentionEncoder(nn.Module):
             no_heads=no_heads,
             no_blocks=no_blocks,
             n_transition=n_transition,
-            use_ada_layer_norm=use_ada_layer_norm,
             n_query=self.n_query,
             n_key=self.n_key,
             blocks_per_ckpt=blocks_per_ckpt,
@@ -393,12 +428,38 @@ class AtomAttentionEncoder(nn.Module):
             Linear(c_atom, c_token, **linear_init_params.linear_q), nn.ReLU()
         )
 
+    def project_atom_pair_term(
+        self,
+        batch: TensorDict,
+        zij_trunk: torch.Tensor,
+    ) -> torch.Tensor:
+        """Precompute this module's trunk pair contribution for a rollout.
+
+        Only valid when ``add_noisy_pos`` is set, since the term is added by
+        ``NoisyPositionEmbedder``.
+
+        Args:
+            batch:
+                Input feature dictionary
+            zij_trunk:
+                [*, N_token, N_token, c_z] Trunk pair representation
+        Returns:
+            [*, N_blocks, N_query, N_key, c_atom_pair] Blocked pair conditioning
+        """
+        return self.noisy_position_embedder.project_atom_pair_term(
+            batch=batch,
+            zij_trunk=zij_trunk,
+            n_query=self.n_query,
+            n_key=self.n_key,
+        )
+
     def get_atom_reps(
         self,
         batch: TensorDict,
         rl: torch.Tensor | None = None,
         si_trunk: torch.Tensor | None = None,
         zij_trunk: torch.Tensor | None = None,
+        atom_pair_term: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -410,6 +471,9 @@ class AtomAttentionEncoder(nn.Module):
                 [*, N_atom, c_s] Trunk single representation (optional)
             zij_trunk:
                 [*, N_atom, N_atom, c_z] Trunk pair representation (optional)
+            atom_pair_term:
+                [*, N_blocks, N_query, N_key, c_atom_pair] Precomputed output of
+                ``NoisyPositionEmbedder.project_atom_pair_term`` (optional)
         Returns:
             ql:
                 [*, N_atom, c_atom] Atom single representation
@@ -440,6 +504,7 @@ class AtomAttentionEncoder(nn.Module):
                 rl=rl,
                 n_query=self.n_query,
                 n_key=self.n_key,
+                atom_pair_term=atom_pair_term,
             )
         else:
             # Initialize atom single representation when trunk / noisy position
@@ -471,11 +536,11 @@ class AtomAttentionEncoder(nn.Module):
     def forward(
         self,
         batch: TensorDict,
-        atom_mask: torch.Tensor,
         rl: torch.Tensor | None = None,
         si_trunk: torch.Tensor | None = None,
         zij_trunk: torch.Tensor | None = None,
         use_high_precision_attention: bool = False,
+        atom_pair_term: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -494,8 +559,6 @@ class AtomAttentionEncoder(nn.Module):
                         and residue index in the reference conformer
                     - "token_mask": [*, N_token] token mask
                     - "num_atoms_per_token": [*, N_token] Number of atoms per token
-            atom_mask:
-                [*, N_atom] Atom mask
             rl:
                 [*, N_atom, 3] Noisy atom positions (optional)
             si_trunk:
@@ -515,11 +578,14 @@ class AtomAttentionEncoder(nn.Module):
                 [*, N_blocks, N_query, N_key, c_atom_pair] Atom pair representation
                 Note: Converted to block format ahead of time due to reduce memory cost
         """
+        atom_mask = batch["atom_mask"]  # Padding mask
+
         atom_feat_args = (
             batch,
             rl,
             si_trunk,
             zij_trunk,
+            atom_pair_term,
         )
         ql, cl, plm = checkpoint_section(
             fn=self.get_atom_reps,
@@ -540,20 +606,35 @@ class AtomAttentionEncoder(nn.Module):
 
         ql = ql * atom_mask.unsqueeze(-1)
 
-        agg_args = (
-            batch["token_mask"],
-            batch["atom_to_token_index"],
-            atom_mask,
-            self.linear_q(ql),
-            -2,
-            "mean",
-        )
-        ai = checkpoint_section(
-            fn=aggregate_atom_feat_to_tokens,
-            args=agg_args,
-            apply_ckpt=self.ckpt_intermediate_steps,
-            use_reentrant=self.use_reentrant,
-        )
+        if (
+            not self.training
+            and not torch.is_grad_enabled()
+            and segmented_reduce_supported(atom_mask.device)
+        ):
+            ai = checkpoint_section(
+                fn=aggregate_atom_feat_to_tokens_segmented,
+                args=(
+                    batch["num_atoms_per_token"],
+                    atom_mask,
+                    self.linear_q(ql),
+                ),
+                apply_ckpt=self.ckpt_intermediate_steps,
+                use_reentrant=self.use_reentrant,
+            )
+        else:
+            ai = checkpoint_section(
+                fn=aggregate_atom_feat_to_tokens,
+                args=(
+                    batch["token_mask"],
+                    batch["atom_to_token_index"],
+                    atom_mask,
+                    self.linear_q(ql),
+                    -2,
+                    "mean",
+                ),
+                apply_ckpt=self.ckpt_intermediate_steps,
+                use_reentrant=self.use_reentrant,
+            )
 
         return ai, ql, cl, plm
 
@@ -574,7 +655,6 @@ class AtomAttentionDecoder(nn.Module):
         n_transition: int,
         n_query: int,
         n_key: int,
-        use_ada_layer_norm: bool,
         blocks_per_ckpt: int | None = None,
         inf: float = 1e9,
         linear_init_params: ConfigDict = lin_init.atom_att_dec_init,
@@ -600,8 +680,6 @@ class AtomAttentionDecoder(nn.Module):
                 Number of queries (block height)
             n_key:
                 Number of keys (block width)
-            use_ada_layer_norm:
-                Whether to apply AdaLN-Zero conditioning
             blocks_per_ckpt:
                 Number of blocks per checkpoint. If set, checkpointing will
                 be used to save memory.
@@ -628,7 +706,6 @@ class AtomAttentionDecoder(nn.Module):
             no_heads=no_heads,
             no_blocks=no_blocks,
             n_transition=n_transition,
-            use_ada_layer_norm=use_ada_layer_norm,
             n_query=n_query,
             n_key=n_key,
             blocks_per_ckpt=blocks_per_ckpt,
@@ -643,7 +720,6 @@ class AtomAttentionDecoder(nn.Module):
     def forward(
         self,
         batch: TensorDict,
-        atom_mask: torch.Tensor,
         ai: torch.Tensor,
         ql: torch.Tensor,
         cl: torch.Tensor,
@@ -656,8 +732,6 @@ class AtomAttentionDecoder(nn.Module):
                 Input feature dictionary. Features used in this function:
                     - "token_mask": [*, N_token] Token mask
                     - "num_atoms_per_token": [*, N_token] Number of atoms per token
-            atom_mask:
-                [*, N_atom] Atom mask
             ai:
                 [*, N_token, c_token] Token representation
             ql:
@@ -673,13 +747,20 @@ class AtomAttentionDecoder(nn.Module):
             rl_update:
                 [*, N_atom, 3] Atom position updates
         """
-        # Broadcast per-token activations to atoms
+        # Broadcast per-token activations to atoms.
+        # Gather via the precomputed ``atom_to_token_index`` rather than
+        # repeating by ``num_atoms_per_token``: the count-based path syncs
+        # device->host 3x per call (measured: 2 inside ``repeat_interleave``
+        # with tensor repeats, 1 in the final ``reshape`` using a 0-dim CUDA
+        # int32 as a shape dimension). This runs once per rollout step (200 per
+        # sample), and a value-dependent output shape cannot be CUDA-graph
+        # captured.
         # [*, N_atom, c_atom]
-        ql = ql + broadcast_token_feat_to_atoms(
+        ql = ql + broadcast_token_feat_to_atoms_by_index(
             token_mask=batch["token_mask"],
-            num_atoms_per_token=batch["num_atoms_per_token"],
+            atom_to_token_index=batch["atom_to_token_index"],
+            atom_mask=batch["atom_mask"],
             token_feat=self.linear_q_in(ai),
-            token_dim=-2,
         )
 
         # Atom transformer
@@ -688,7 +769,7 @@ class AtomAttentionDecoder(nn.Module):
             a=ql,
             s=cl,
             z=plm,
-            mask=atom_mask,
+            mask=batch["atom_mask"],  # Padding mask
             use_high_precision_attention=use_high_precision_attention,
         )
 

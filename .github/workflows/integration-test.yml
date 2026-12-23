@@ -1,0 +1,62 @@
+name: Run integration tests with docker image
+
+on:
+  schedule:
+    # GitHub-hosted schedulers see heavy contention on the hour; offsetting by
+    # 17 minutes reduces queue delay and avoids colliding with other
+    # brev-runner-launching workflows that fire on :00.
+    #
+    # `on.schedule` cron entries can't be conditioned on `github.repository`
+    # (no expression context is available there), so both times are
+    # registered here and each job's `if` picks the one that matches its repo.
+    - cron: '17 3 * * *' # daily at 03:17 UTC - aqlaboratory/openfold-3
+    - cron: '17 4 * * *' # daily at 04:17 UTC - other repos 
+  workflow_dispatch:
+
+jobs:
+  test-pixi-cuda-brev:
+    if: |
+      github.event_name != 'schedule' ||
+      (vars.RUN_NIGHTLY == 'true' && github.event.schedule == vars.NIGHTLY_CRON)
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # Do not interrupt sibling provisioning before its cleanup mapping exists.
+      fail-fast: false
+      matrix:
+        include:
+          - pixi_env: "openfold3-cuda12"
+          - pixi_env: "openfold3-cuda13"
+    concurrency:
+      group: ${{ github.workflow }}-pixi-cuda-brev-${{ github.head_ref || github.ref }}-${{ matrix.pixi_env }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/ci-integration-test-pixi-cuda-brev-reusable.yml
+    with:
+      pixi_env: ${{ matrix.pixi_env }}
+      brev_instance_type: g5.4xlarge,g6.4xlarge
+    secrets: inherit
+
+  test-pixi-amd:
+    if: |
+      github.event_name != 'schedule' ||
+      (vars.RUN_NIGHTLY == 'true' && github.event.schedule == vars.NIGHTLY_CRON)
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      # One persistent amd-gpu box: run envs one at a time so they don't
+      # compete for the GPU, and let each finish even if another fails.
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pixi_env: "openfold3-rocm7"
+          - pixi_env: "openfold3-rocm10"
+    concurrency:
+      group: ${{ github.workflow }}-pixi-amd-${{ github.head_ref || github.ref }}-${{ matrix.pixi_env }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/ci-integration-test-pixi-amd-reusable.yml
+    with:
+      pixi_env: ${{ matrix.pixi_env }}
+    secrets: inherit

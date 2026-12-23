@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,8 +22,7 @@ from ml_collections import ConfigDict
 from torch import nn
 
 import openfold3.core.config.default_linear_init_config as lin_init
-
-from .linear import Linear
+from openfold3.core.model.primitives.linear import Linear
 
 triton_is_installed = importlib.util.find_spec("triton") is not None
 if triton_is_installed:
@@ -54,8 +53,8 @@ class SwiGLU(nn.Module):
         self.linear_b = Linear(self.c_in, self.c_out, **linear_init_params.linear_b)
         self.swish = nn.SiLU()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if triton_is_installed and x.is_cuda:
+    def forward(self, x: torch.Tensor, use_kernel: bool = False) -> torch.Tensor:
+        if use_kernel:
             return LigerSiLUMulFunction.apply(self.linear_a(x), self.linear_b(x))
 
         return self.swish(self.linear_a(x)) * self.linear_b(x)

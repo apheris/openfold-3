@@ -1,4 +1,5 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import json
 import logging
-import operator
 import os
 import shutil
 import sys
@@ -27,12 +28,18 @@ import ml_collections as mlc
 import pytorch_lightning as pl
 import torch
 import wandb
+from lightning_fabric.plugins.environments.cluster_environment import (
+    ClusterEnvironment,
+)
+from lightning_fabric.plugins.environments.lightning import LightningEnvironment
+from lightning_fabric.plugins.environments.mpi import MPIEnvironment
+from lightning_fabric.plugins.environments.slurm import SLURMEnvironment
 from lightning_fabric.utilities.rank_zero import _get_rank
 from pydantic import BaseModel
 from pytorch_lightning.callbacks.lr_monitor import LearningRateMonitor
 from pytorch_lightning.callbacks.model_checkpoint import ModelCheckpoint
 from pytorch_lightning.loggers import WandbLogger
-from pytorch_lightning.plugins.environments import MPIEnvironment
+from pytorch_lightning.profilers import PyTorchProfiler
 from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
 
 from openfold3.core.data.framework.data_module import (
@@ -42,9 +49,12 @@ from openfold3.core.data.framework.data_module import (
 )
 from openfold3.core.runners.writer import OF3OutputWriter
 from openfold3.core.utils.callbacks import (
+    LogExperimentConfig,
     LogInferenceQuerySet,
+    MemorySnapshot,
     PredictTimer,
     RankSpecificSeedCallback,
+    SecondsPerIterationProgressBar,
 )
 from openfold3.core.utils.checkpoint_loading_utils import (
     get_state_dict_from_checkpoint,
@@ -53,10 +63,12 @@ from openfold3.core.utils.checkpoint_loading_utils import (
 from openfold3.core.utils.precision_utils import OF3DeepSpeedPrecision
 from openfold3.core.utils.script_utils import set_ulimits
 from openfold3.entry_points.validator import (
+    ClusterEnvironmentOption,
     ExperimentConfig,
+    InferenceExperimentConfig,
     TrainingExperimentConfig,
-    generate_seeds,
 )
+from openfold3.projects.of3_all_atom import safe_globals  # noqa: F401
 from openfold3.projects.of3_all_atom.config.dataset_configs import (
     InferenceDatasetSpec,
     InferenceJobConfig,
@@ -65,24 +77,14 @@ from openfold3.projects.of3_all_atom.config.dataset_configs import (
 from openfold3.projects.of3_all_atom.config.inference_query_format import (
     InferenceQuerySet,
 )
-from openfold3.projects.of3_all_atom.model import OpenFold3
-from openfold3.projects.of3_all_atom.project_entry import OF3ProjectEntry
+from openfold3.projects.of3_all_atom.model import MODEL_VERSION as OF3_MODEL_VERSION
+from openfold3.projects.of3_all_atom.project_entry import ModelUpdate, OF3ProjectEntry
 
 logger = logging.getLogger(__name__)
 
-# # Add OpenFold3 model to safe models to load
-torch.serialization.add_safe_globals(
-    [
-        OpenFold3,
-        mlc.ConfigDict,
-        mlc.FieldReference,
-        int,
-        bool,
-        float,
-        operator.add,
-        mlc.config_dict._Op,
-    ]
-)
+INFERENCE_INTERMEDIATES_DIRNAME = "openfold3_intermediates"
+MSA_INTERMEDIATE_DIRNAME = "colabfold_msas"
+TEMPLATE_INTERMEDIATE_DIRNAME = "template_data"
 
 
 def rank_zero_only(fn):
@@ -97,6 +99,34 @@ def rank_zero_only(fn):
     return wrapper
 
 
+def _accelerator_will_use_mps(accelerator: str) -> bool:
+    """Whether `accelerator` resolves to MPS at runtime.
+
+    True for `"mps"`, and also for `"gpu"`/`"auto"` (PyTorch Lightning's
+    defaults) whenever MPS is the available accelerator.
+    """
+    if accelerator not in ("mps", "gpu", "auto"):
+        return False
+    from pytorch_lightning.accelerators import MPSAccelerator
+
+    return MPSAccelerator.is_available()
+
+
+def _model_update_with_mps_preset(model_update: ModelUpdate) -> ModelUpdate:
+    """Add the `mps` preset to `model_update` unless it's already present.
+
+    `model_update.custom` still overrides any value from the preset, since
+    presets are applied before `custom` (see
+    `ProjectEntry.get_model_config_with_update`).
+    """
+    if "mps" in model_update.presets:
+        return model_update
+    return ModelUpdate(
+        presets=[*model_update.presets, "mps"],
+        custom=model_update.custom,
+    )
+
+
 class ExperimentRunner(ABC):
     """Abstract class for experiments"""
 
@@ -109,6 +139,8 @@ class ExperimentRunner(ABC):
 
         # typical model update config
         self.model_update = experiment_config.model_update
+        self.memory_snapshot = experiment_config.memory_snapshot
+        self.profiler_config = experiment_config.profiler
 
     def setup(self) -> None:
         """Set up the experiment environment.
@@ -119,6 +151,10 @@ class ExperimentRunner(ABC):
 
         # Set resource limits
         set_ulimits()
+
+        precision = self.experiment_config.experiment_settings.fp32_matmul_precision
+        torch.set_float32_matmul_precision(precision)
+        logger.info(f"Set fp32 matmul precision to {precision!r}")
 
     ###############
     # Model and dataset setup
@@ -131,7 +167,10 @@ class ExperimentRunner(ABC):
     @cached_property
     def model_config(self) -> mlc.ConfigDict:
         """Retrieve the model configuration."""
-        return self.project_entry.get_model_config_with_update(self.model_update)
+        model_update = self.model_update
+        if _accelerator_will_use_mps(self.pl_trainer_args.accelerator):
+            model_update = _model_update_with_mps_preset(model_update)
+        return self.project_entry.get_model_config_with_update(model_update)
 
     @cached_property
     def lightning_module(self) -> pl.LightningModule:
@@ -168,10 +207,7 @@ class ExperimentRunner(ABC):
 
     @cached_property
     def lightning_data_module(self):
-        return DataModule(
-            self.data_module_config,
-            world_size=self.world_size,
-        )
+        return DataModule(self.data_module_config)
 
     ###############
     # Distributed properties
@@ -205,15 +241,62 @@ class ExperimentRunner(ABC):
     def is_rank_zero(self) -> bool:
         """Check if the current process is rank zero in an MPI environment."""
         if self.is_mpi:
-            return self.cluster_environment.global_rank() == 0
+            env = self.cluster_environment
+            assert env is not None  # is_mpi always resolves to MPIEnvironment
+            return env.global_rank() == 0
         else:
             _rank = _get_rank()
             return (_rank is None) or (_rank == 0)
 
     @property
-    def cluster_environment(self) -> MPIEnvironment | None:
-        """Return the MPI cluster environment if enabled."""
-        return MPIEnvironment() if self.is_mpi else None
+    def cluster_environment(self) -> ClusterEnvironment | None:
+        """Cluster environment passed to Lightning.
+
+        Default (``auto``): SLURM manages the ranks only if this process was
+        launched by ``srun``; otherwise Lightning starts the ranks locally.
+        This holds for single- and multi-GPU runs alike. Returns
+        ``LightningEnvironment`` inside a SLURM allocation without srun, and
+        ``None`` (Lightning detects the environment) everywhere else.
+
+        To change it, set ``pl_trainer_args.cluster_environment`` in the
+        runner yaml or pass ``run_openfold predict --cluster-environment``:
+        ``local`` -> ``LightningEnvironment``, ``slurm`` ->
+        ``SLURMEnvironment``, ``mpi`` -> ``MPIEnvironment`` (also selected by
+        the legacy ``mpi_plugin`` flag).
+
+        Lightning's own detection adopts ``SLURMEnvironment`` for any process
+        inside a SLURM allocation, including ``sbatch`` without ``srun``, where
+        no sibling ranks are ever launched and distributed init blocks forever
+        (issue #47). ``SLURM_STEP_ID`` is only set for srun-launched steps, so
+        its absence identifies that case.
+        """
+        choice = self.pl_trainer_args.cluster_environment
+        if self.is_mpi:
+            # Legacy flag, equivalent to cluster_environment="mpi".
+            choice = ClusterEnvironmentOption.MPI
+
+        explicit_environments: dict[
+            ClusterEnvironmentOption, type[ClusterEnvironment]
+        ] = {
+            ClusterEnvironmentOption.SLURM: SLURMEnvironment,
+            ClusterEnvironmentOption.LOCAL: LightningEnvironment,
+            ClusterEnvironmentOption.MPI: MPIEnvironment,
+        }
+        if choice in explicit_environments:
+            return explicit_environments[choice]()
+
+        # ClusterEnvironmentOption.AUTO
+        if SLURMEnvironment.detect() and "SLURM_STEP_ID" not in os.environ:
+            logger.warning(
+                "Inside a SLURM allocation but not launched by srun: using the"
+                " local launcher instead of SLURM rank binding. Set"
+                " pl_trainer_args.cluster_environment to 'slurm' or 'local' to"
+                " silence this warning, and launch with"
+                " `srun --ntasks-per-node=<devices>` if SLURM should manage"
+                " the ranks."
+            )
+            return LightningEnvironment()
+        return None
 
     @cached_property
     def strategy(self) -> DDPStrategy | DeepSpeedStrategy | str:
@@ -227,12 +310,7 @@ class ExperimentRunner(ABC):
                 ),
                 timeout=self.pl_trainer_args.distributed_timeout,
             )
-
-            _use_deepspeed_adam = (
-                self.model_config.settings.optimizer.use_deepspeed_adam
-            )
-            if not _use_deepspeed_adam:
-                _strategy.config["zero_force_ds_cpu_optimizer"] = False
+            _strategy.config["zero_force_ds_cpu_optimizer"] = False
 
             return _strategy
 
@@ -251,8 +329,21 @@ class ExperimentRunner(ABC):
 
     @cached_property
     def callbacks(self):
-        """Set up and return the list of training callbacks."""
-        _callbacks = []
+        """Set up and return the list of callbacks."""
+        _callbacks: list[pl.Callback] = []
+        if self.pl_trainer_args.enable_progress_bar:
+            _callbacks.append(SecondsPerIterationProgressBar())
+
+        if self.memory_snapshot.enabled:
+            _callbacks.append(
+                MemorySnapshot(
+                    output_path=self.memory_snapshot.output_path,
+                    start_step=self.memory_snapshot.start_step,
+                    dump_on_oom=self.memory_snapshot.dump_on_oom,
+                    stacks=self.memory_snapshot.stacks,
+                )
+            )
+
         return _callbacks
 
     @cached_property
@@ -265,11 +356,39 @@ class ExperimentRunner(ABC):
     # pl.Trainer class and run command
     ###############
 
+    def _build_profiler(self) -> PyTorchProfiler:
+        """Build a PyTorch profiler from the profiler config."""
+        cfg = self.profiler_config
+        return PyTorchProfiler(
+            dirpath=cfg.dirpath,
+            filename=cfg.filename,
+            schedule=torch.profiler.schedule(
+                skip_first=cfg.skip_first,
+                wait=cfg.wait,
+                warmup=cfg.warmup,
+                active=cfg.active,
+                repeat=cfg.repeat,
+            ),
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                torch.profiler.ProfilerActivity.CUDA,
+            ],
+            record_shapes=cfg.record_shapes,
+            profile_memory=cfg.profile_memory,
+            with_stack=cfg.with_stack,
+            on_trace_ready=torch.profiler.tensorboard_trace_handler(cfg.dirpath),
+        )
+
     @cached_property
     def trainer(self) -> pl.Trainer:
         """Create and return the trainer instance."""
         trainer_args = self.pl_trainer_args.model_dump(
-            exclude={"deepspeed_config_path", "distributed_timeout", "mpi_plugin"}
+            exclude={
+                "deepspeed_config_path",
+                "distributed_timeout",
+                "mpi_plugin",
+                "cluster_environment",
+            }
         )
         trainer_args.update(
             {
@@ -277,11 +396,18 @@ class ExperimentRunner(ABC):
                 "strategy": self.strategy,
                 "callbacks": self.callbacks,
                 "logger": self.loggers,
-                # If DeepSpeed is enabled, these values will be passed to the DS config
-                "gradient_clip_val": self.model_config.settings.gradient_clipping,
-                "gradient_clip_algorithm": "norm",
             }
         )
+
+        if self.profiler_config.enabled:
+            trainer_args["profiler"] = self._build_profiler()
+
+        # DDP/DeepSpeed strategies carry the cluster environment themselves; the
+        # plain "auto" strategy does not, so pass it as a plugin to make the
+        # resolution identical for single- and multi-GPU runs.
+        cluster_environment = self.cluster_environment
+        if isinstance(self.strategy, str) and cluster_environment is not None:
+            trainer_args["plugins"] = [cluster_environment]
 
         return pl.Trainer(**trainer_args)
 
@@ -309,7 +435,7 @@ class ExperimentRunner(ABC):
         else:
             raise ValueError(
                 f"""Invalid mode argument: {self.mode}. Choose one of "
-                "'train', 'test', 'predict', 'profile'."""
+                "'train', 'test', 'predict', 'eval'."""
             )
 
         return target_method(
@@ -341,6 +467,8 @@ class TrainingExperimentRunner(ExperimentRunner):
         self.logging_config = experiment_config.logging_config
         self.checkpoint_config = experiment_config.checkpoint_config
 
+        self.update_trainer_config()
+
     def setup(self) -> None:
         """Set up the experiment environment.
 
@@ -349,12 +477,75 @@ class TrainingExperimentRunner(ExperimentRunner):
         """
         super().setup()
         self._setup_logger()
-        self._set_random_seed()
         if self.use_wandb:
             self._wandb_setup()
 
         if self.do_manual_ckpt_loading:
             self.manual_load_checkpoint()
+
+    def _set_trainer_gradient_clipping(
+        self, clip_val: float | None, algorithm: str | None
+    ) -> None:
+        """Set pl_trainer_args gradient clipping, erroring on conflicting settings."""
+        gradient_clip_val = self.pl_trainer_args.gradient_clip_val
+        gradient_clip_algorithm = self.pl_trainer_args.gradient_clip_algorithm
+        val_conflicts = gradient_clip_val not in (None, clip_val)
+        algorithm_conflicts = gradient_clip_algorithm not in (None, algorithm)
+        if val_conflicts or algorithm_conflicts:
+            raise ValueError(
+                f"pl_trainer_args ({gradient_clip_val=}, {gradient_clip_algorithm=}) "
+                f"conflicts with the settings implied by the model config's "
+                f"settings.gradient_clipping ({clip_val=}, {algorithm=}). Configure "
+                f"gradient clipping with "
+                f"model_update.custom.settings.gradient_clipping instead."
+            )
+        self.pl_trainer_args.gradient_clip_val = clip_val
+        self.pl_trainer_args.gradient_clip_algorithm = algorithm
+
+    def update_trainer_config(self):
+        """
+        Update trainer configuration based on model settings.
+        This handles gradient clipping and accumulation settings.
+        """
+        if self.model_config.settings.gradient_clipping.per_sample_clipping:
+            self._set_trainer_gradient_clipping(None, None)
+
+            # The training step with per-sample gradient clipping handles this
+            # internally PL does not support manual optimization with
+            # accumulate_grad_batches
+            if self.pl_trainer_args.accumulate_grad_batches > 1:
+                # If set in trainer args, move to model config and set to 1 in trainer
+                pl_accum_grad_batches = self.pl_trainer_args.accumulate_grad_batches
+                self.model_config.update(
+                    {
+                        "settings": {
+                            "manual_optimization": {
+                                "accumulate_grad_batches": pl_accum_grad_batches
+                            }
+                        }
+                    }
+                )
+                self.pl_trainer_args.accumulate_grad_batches = 1
+
+            # Disable the `LearningRateMonitor` callback, logging is handled
+            # manually in the training step
+            if self.logging_config.log_lr and self.use_wandb:
+                self.model_config.update(
+                    {"settings": {"manual_optimization": {"log_lr": True}}}
+                )
+                self.logging_config.log_lr = False
+
+        else:
+            # If not doing per-sample grad clipping, set the clipping value in
+            # the trainer args to be handled by PL
+            clip_val = self.model_config.settings.gradient_clipping.clip_val
+
+            # If DeepSpeed is enabled, these values will be passed to the DS config
+            self._set_trainer_gradient_clipping(clip_val, "norm")
+
+        # Update distributed sync seed used in the model
+        # Currently used to sync the number of recycles across ranks
+        self.model_config.update({"architecture": {"shared": {"sync_seed": self.seed}}})
 
     @cached_property
     def data_module_config(self) -> DataModuleConfig:
@@ -380,12 +571,14 @@ class TrainingExperimentRunner(ExperimentRunner):
         # If resuming from existing wandb run, do not manually load checkpoint
         if self.resume_existing_run:
             return False
-        return self.ckpt_load_settings.manual_checkpoint_loading
+        do_manual = self.ckpt_load_settings.manual_checkpoint_loading
+        logger.info(f"Manual checkpoint loading: {do_manual}")
+        return do_manual
 
     def manual_load_checkpoint(self):
         init_from_ema_weights = self.ckpt_load_settings.init_from_ema_weights
         ckpt = load_checkpoint(Path(self.restart_checkpoint_path))
-        state_dict = get_state_dict_from_checkpoint(
+        state_dict, ema = get_state_dict_from_checkpoint(
             ckpt, init_from_ema_weights=init_from_ema_weights
         )
 
@@ -393,7 +586,18 @@ class TrainingExperimentRunner(ExperimentRunner):
         self.lightning_module.load_state_dict(
             state_dict, strict=self.ckpt_load_settings.strict_loading
         )
-        self.lightning_module.ema.load_state_dict(ckpt["ema"])
+
+        self.lightning_module.ema.load_state_dict(ema)
+
+        configured_ema_decay = self.model_config.settings.ema.decay
+        loaded_ema_decay = self.lightning_module.ema.decay
+        if configured_ema_decay != loaded_ema_decay:
+            logger.info(
+                "Overriding checkpoint EMA decay (%s) with config EMA decay (%s).",
+                loaded_ema_decay,
+                configured_ema_decay,
+            )
+        self.lightning_module.ema.decay = configured_ema_decay
 
         if self.ckpt_load_settings.restore_lr_scheduler:
             last_global_step = int(ckpt["global_step"])
@@ -427,9 +631,9 @@ class TrainingExperimentRunner(ExperimentRunner):
         """Determine if WandB should be used.
 
         Returns:
-            True if WandB configuration is provided and is rank zero
+            True if WandB configuration is provided
         """
-        return self.logging_config.wandb_config and self.is_rank_zero
+        return self.logging_config.wandb_config
 
     def _wandb_setup(self) -> None:
         """Initialize WandB logging and store configuration files."""
@@ -439,16 +643,17 @@ class TrainingExperimentRunner(ExperimentRunner):
             self.output_dir,
         )
 
-        if self.is_rank_zero and self.logging_config.log_grads:
-            self.wandb.logger.watch(
-                self.lightning_module, log="gradients", log_graph=False
-            )
+        if self.is_rank_zero:
+            if self.logging_config.log_grads:
+                self.wandb.logger.watch(
+                    self.lightning_module, log="gradients", log_graph=False
+                )
 
-        self.wandb.store_configs(
-            self.experiment_config,
-            self.data_module_config,
-            self.model_config,
-        )
+            self.wandb.store_configs(
+                self.experiment_config,
+                self.data_module_config,
+                self.model_config,
+            )
 
     def _setup_logger(self) -> None:
         """Configure the logging settings.
@@ -463,30 +668,6 @@ class TrainingExperimentRunner(ExperimentRunner):
         log_filepath = self.log_dir / "console_logs.log"
         logging.basicConfig(filename=log_filepath, level=log_level, filemode="w")
 
-    def _set_random_seed(self) -> None:
-        """Set the random seed for reproducibility."""
-
-        seed = self.seed
-        if seed is None and self.is_distributed:
-            raise ValueError("For distributed training, seed must be specified")
-
-        if not isinstance(seed, int):
-            raise ValueError(
-                f"seed={seed} must be an integer. Please provide a valid seed."
-            )
-
-        logger.info(f"Running with seed: {seed}")
-
-        # The datamodule is reseeded with the data_seed, and the model will be
-        # reseeded per rank with the RankSpecificSeedCallback, so most of the
-        # seed_everything() initialization does not matter. This does still
-        # seed the distributed sampler, which will otherwise default to seed 0.
-        pl.seed_everything(seed, workers=True)
-
-        update_dict = {"architecture": {"shared": {"sync_seed": seed}}}
-
-        self.model_config.update(update_dict)
-
     @cached_property
     def loggers(self):
         """Retrieve the list of loggers to be used in the experiment."""
@@ -498,11 +679,16 @@ class TrainingExperimentRunner(ExperimentRunner):
     @cached_property
     def callbacks(self):
         """Set up and return the list of training callbacks."""
-        _callbacks = [RankSpecificSeedCallback(base_seed=self.seed)]
+        _callbacks = list(super().callbacks)
+
+        _callbacks.append(RankSpecificSeedCallback(base_seed=self.seed))
 
         _checkpoint = self.checkpoint_config
-        if _checkpoint is not None:
+        if _checkpoint is not None and self.pl_trainer_args.enable_checkpointing:
             _callbacks.append(ModelCheckpoint(**_checkpoint.model_dump()))
+
+        if self.model_config.settings.debug.log_iteration_time:
+            _callbacks.append(PredictTimer(output_dir=None))
 
         _log_lr = self.logging_config.log_lr
         if _log_lr and self.use_wandb:
@@ -511,18 +697,27 @@ class TrainingExperimentRunner(ExperimentRunner):
         return _callbacks
 
 
-class InferenceExperimentRunner(ExperimentRunner):
-    """Training experiment builder."""
+@contextlib.contextmanager
+def skip_random_init():
+    import openfold3.core.model.primitives.initialization as m
 
-    def __init__(
-        self,
-        experiment_config,
-        num_diffusion_samples: int | None = None,
-        num_model_seeds: int | None = None,
-        use_msa_server: bool = False,
-        use_templates: bool = False,
-        output_dir: Path | None = None,
-    ):
+    def noop_init(*args, **kwargs):
+        pass
+
+    original_trunc_normal_init = m.trunc_normal_init_
+    try:
+        m.trunc_normal_init_ = noop_init
+        yield
+    finally:
+        m.trunc_normal_init_ = original_trunc_normal_init
+
+
+class InferenceExperimentRunner(ExperimentRunner):
+    """Inference experiment builder."""
+
+    experiment_config: InferenceExperimentConfig
+
+    def __init__(self, experiment_config: InferenceExperimentConfig):
         super().__init__(experiment_config)
 
         self.experiment_config = experiment_config
@@ -532,55 +727,29 @@ class InferenceExperimentRunner(ExperimentRunner):
         self.data_module_args = experiment_config.data_module_args
         self.seeds = experiment_config.experiment_settings.seeds
         self.output_writer_settings = experiment_config.output_writer_settings
+        # (query_id, seed) pairs that already have outputs and are not re-predicted
+        self.skip_datapoints: list[tuple[str, int]] = []
 
-        self.update_config_with_cli_args(
-            num_diffusion_samples,
-            num_model_seeds,
-            output_dir,
-            use_msa_server,
-            use_templates,
+        msa_settings = experiment_config.msa_computation_settings
+        intermediate_root = self.output_dir / INFERENCE_INTERMEDIATES_DIRNAME
+        msa_settings._set_workspace_root(intermediate_root / MSA_INTERMEDIATE_DIRNAME)
+        msa_settings.set_saved_output_root(self.output_dir / "msas")
+        template_settings = experiment_config.template_preprocessor_settings
+        template_settings._set_inference_output_directory(
+            intermediate_root
+            / TEMPLATE_INTERMEDIATE_DIRNAME
+            / msa_settings.run_directory_name
         )
-
-    def set_num_diffusion_samples(self, num_diffusion_samples: int) -> None:
-        update_dict = {
-            "architecture": {
-                "shared": {
-                    "diffusion": {"no_full_rollout_samples": num_diffusion_samples}
-                }
-            }
-        }
-        model_config = self.model_config
-        model_config.update(update_dict)
 
     @cached_property
     def num_diffusion_samples(self) -> int:
         return self.model_config.architecture.shared.diffusion.no_full_rollout_samples
 
-    def update_config_with_cli_args(
-        self,
-        num_diffusion_samples: int | None,
-        num_model_seeds: int | None,
-        output_dir: Path | None,
-        use_msa_server: bool = False,
-        use_templates: bool = False,
-    ):
-        """Updates configuration given command line args."""
-        if output_dir:
-            self.experiment_config.experiment_settings.output_dir = output_dir
-
-        if num_diffusion_samples:
-            logger.info(f"Set diffusion samples to {num_diffusion_samples}")
-            self.set_num_diffusion_samples(num_diffusion_samples)
-
-        if num_model_seeds:
-            start_seed = 42
-            self.seeds = generate_seeds(start_seed, num_model_seeds)
-
-        if use_msa_server:
-            self.experiment_config.experiment_settings.use_msa_server = True
-
-        if use_templates:
-            self.experiment_config.experiment_settings.use_templates = True
+    @cached_property
+    def lightning_module(self) -> pl.LightningModule:
+        """Instantiate without random initialization to speed up inference setup."""
+        with skip_random_init():
+            return self.project_entry.runner(self.model_config, log_dir=self.log_dir)
 
     @cached_property
     def use_msa_server(self) -> bool:
@@ -590,37 +759,54 @@ class InferenceExperimentRunner(ExperimentRunner):
     def use_templates(self) -> bool:
         return self.experiment_config.experiment_settings.use_templates
 
-    @cached_property
-    def pae_enabled(self) -> bool:
-        return self.model_config.architecture.heads.pae.enabled
-
     def remove_completed_queries_from_query_set(self, inference_query_set):
-        """Returns a new inference query set with previously completed runs removed."""
+        """Returns a new inference query set with previously completed runs removed.
+
+        A seed of a query counts as completed if a structure is present for all
+        diffusion samples. Queries whose seeds have all completed are removed from
+        the query set. For partially completed queries, the completed
+        (query_id, seed) pairs are stored in ``self.skip_datapoints`` so that only
+        the missing seeds are predicted.
+        """
 
         completed_structures = []
+        self.skip_datapoints = []
         structure_format = self.output_writer_settings.structure_format
 
         for query_id in inference_query_set.queries:
-            ## a structure must be present for all seeds and all diffusion samples
-            ## to count as completed
-            structure_exists = True
+            completed_seeds = []
+            all_seeds_completed = True
             for seed in self.seeds:
                 output_subdir = self.output_dir / query_id / f"seed_{seed}"
-                for s in range(self.num_diffusion_samples):
-                    file_prefix = (
+                seed_completed = all(
+                    (
                         output_subdir / f"{query_id}_seed_{seed}_sample_{s + 1}"
-                    )
-                    structure_file = Path(f"{file_prefix}_model.{structure_format}")
-                    structure_exists = structure_file.exists() and structure_exists
+                        f"_model.{structure_format}"
+                    ).exists()
+                    for s in range(self.num_diffusion_samples)
+                )
+                if seed_completed:
+                    completed_seeds.append(seed)
+                all_seeds_completed = all_seeds_completed and seed_completed
 
-            if structure_exists:
+            if all_seeds_completed:
                 completed_structures.append(query_id)
+            else:
+                self.skip_datapoints.extend(
+                    (query_id, seed) for seed in completed_seeds
+                )
 
         logger.info(
-            "Skipping existing structures is enabled.Will skip "
+            "Skipping existing structures is enabled. Will skip "
             f"the following {len(completed_structures)} structures:"
             f" {completed_structures}"
         )
+        if self.skip_datapoints:
+            logger.info(
+                "Will skip the following "
+                f"{len(self.skip_datapoints)} completed (query_id, seed) pairs of "
+                f"partially completed structures: {self.skip_datapoints}"
+            )
 
         deduplicated_queries = {
             q_id: q
@@ -633,6 +819,42 @@ class InferenceExperimentRunner(ExperimentRunner):
 
         return deduplicated_inference_set
 
+    def _load_state_dict_with_version_validation(self, state_dict: dict) -> None:
+        """Validate checkpoint keys, warning if only version_tensor is missing."""
+        # perform the key check manually.
+        model_keys = set(self.lightning_module.state_dict().keys())
+        ckpt_keys = set(state_dict.keys())
+        missing = model_keys - ckpt_keys
+        unexpected = ckpt_keys - model_keys
+
+        # warns on missing version tensor
+        if missing == {"model.version_tensor"} and not unexpected:
+            logger.warning(
+                "No version_tensor found for this checkpoint. "
+                "Assuming the user knows the given checkpoint parameters are compatible"
+                " with the model, continuing..."
+            )
+            self.lightning_module.load_state_dict(state_dict, strict=False)
+            return
+
+        elif missing or unexpected:
+            raise ValueError(
+                f"Checkpoint state_dict keys do not match model state_dict keys. "
+                f"Missing keys: {missing}, Unexpected keys: {unexpected}"
+            )
+
+        # raise error if version tensor is present but does not match
+        loaded_model_version = state_dict.get("model.version_tensor")
+        current_model_verison = OF3_MODEL_VERSION
+        if not torch.equal(loaded_model_version, current_model_verison):
+            raise ValueError(
+                f"Loaded checkpoint model version ({loaded_model_version}) does not"
+                f" match current model version ({current_model_verison})."
+                f" Please verify your checkpoint selection."
+            )
+        self.lightning_module.load_state_dict(state_dict, strict=True)
+        return
+
     def setup(self) -> None:
         """Set up environment and load checkpoints."""
         super().setup()
@@ -640,8 +862,8 @@ class InferenceExperimentRunner(ExperimentRunner):
         self._log_model_config()
         logger.info(f"Loading weights from {self.ckpt_path}")
         ckpt = load_checkpoint(self.ckpt_path)
-        state_dict = get_state_dict_from_checkpoint(ckpt, init_from_ema_weights=True)
-        self.lightning_module.load_state_dict(state_dict, strict=True)
+        state_dict, _ = get_state_dict_from_checkpoint(ckpt, init_from_ema_weights=True)
+        self._load_state_dict_with_version_validation(state_dict)
 
     def run(self, inference_query_set) -> None:
         """Set up the experiment environment."""
@@ -665,15 +887,18 @@ class InferenceExperimentRunner(ExperimentRunner):
     @cached_property
     def callbacks(self):
         """Set up prediction writer callback."""
-        _callbacks = [
-            OF3OutputWriter(
-                output_dir=self.output_dir,
-                pae_enabled=self.pae_enabled,
-                **self.output_writer_settings.model_dump(),
-            ),
-            PredictTimer(self.output_dir),
-            LogInferenceQuerySet(self.output_dir),
-        ]
+        _callbacks = list(super().callbacks)
+        _callbacks.extend(
+            [
+                OF3OutputWriter(
+                    output_dir=self.output_dir,
+                    **self.output_writer_settings.model_dump(),
+                ),
+                PredictTimer(self.output_dir),
+                LogInferenceQuerySet(self.output_dir),
+                LogExperimentConfig(self.output_dir, self.experiment_config),
+            ]
+        )
         return _callbacks
 
     @cached_property
@@ -685,6 +910,8 @@ class InferenceExperimentRunner(ExperimentRunner):
             msa=self.dataset_config_kwargs.msa,
             template=self.dataset_config_kwargs.template,
             template_preprocessor_settings=self.experiment_config.template_preprocessor_settings,
+            pocket_sampling=self.dataset_config_kwargs.pocket_sampling,
+            skip_datapoints=self.skip_datapoints,
         )
         inference_spec = InferenceDatasetSpec(config=inference_config)
         return DataModuleConfig(
@@ -695,7 +922,6 @@ class InferenceExperimentRunner(ExperimentRunner):
     def lightning_data_module(self):
         return InferenceDataModule(
             self.data_module_config,
-            world_size=self.world_size,
             use_msa_server=self.use_msa_server,
             use_templates=self.use_templates,
             msa_computation_settings=self.experiment_config.msa_computation_settings,
@@ -719,36 +945,49 @@ class InferenceExperimentRunner(ExperimentRunner):
         with open(log_path, "w") as fp:
             fp.write(self.model_config.to_json_best_effort(indent=4))
 
-    def _maybe_remove_dir(self, path):
-        if path.exists():
+    def _cleanup_template_intermediates(self) -> None:
+        """Remove the template directory created by this run."""
+        template_settings = self.experiment_config.template_preprocessor_settings
+        path = template_settings._run_owned_output_directory
+        if path is None or template_settings.save_template_data:
+            return
+        with contextlib.suppress(FileNotFoundError):
             shutil.rmtree(path)
+        template_settings._record_output_directory_removed()
+
+    def cleanup_msa_workspace(self):
+        """Remove the temporary MSA workspace created by this run."""
+        msa_settings = self.experiment_config.msa_computation_settings
+        try:
+            msa_settings.cleanup_workspace()
+        except OSError:
+            logger.warning(
+                "Could not remove temporary MSA workspace for run %s",
+                msa_settings.run_directory_name,
+                exc_info=True,
+            )
+
+    def cleanup_intermediates(self) -> None:
+        """Remove the temporary directories created by this inference run."""
+        self.cleanup_msa_workspace()
+        msa_settings = self.experiment_config.msa_computation_settings
+        if self.use_templates and msa_settings.cleanup_msa_dir:
+            try:
+                self._cleanup_template_intermediates()
+            except OSError:
+                logger.warning(
+                    "Could not remove template intermediates for run %s",
+                    msa_settings.run_directory_name,
+                    exc_info=True,
+                )
 
     def cleanup(self):
-        """Cleanup directories from colabfold MSA"""
+        """Remove temporary inference files and the empty log directory."""
+        self.cleanup_intermediates()
+
         if self.is_rank_zero and self.log_dir.is_dir() and not os.listdir(self.log_dir):
             print("Removing empty log directory...")
             self.log_dir.rmdir()
-
-        if self.use_msa_server and self.is_rank_zero:
-            print("Cleaning up MSA directories...")
-
-            # Always remove raw directory
-            # TODO: Change to use ColabFoldQueryRunner.cleanup() when
-            # msa processing is performed in `prepare_data` lightning data hook
-            raw_colabfold_msa_path = (
-                self.experiment_config.msa_computation_settings.msa_output_directory
-                / "raw"
-            )
-            self._maybe_remove_dir(raw_colabfold_msa_path)
-            if self.experiment_config.msa_computation_settings.cleanup_msa_dir:
-                msa_output_dir = (
-                    self.experiment_config.msa_computation_settings.msa_output_directory
-                )
-                logger.info(f"Removing MSA output directory: {msa_output_dir}")
-                self._maybe_remove_dir(msa_output_dir)
-                if self.use_templates:
-                    template_dir = self.experiment_config.template_preprocessor_settings.structure_directory.parent  # noqa: E501
-                    self._maybe_remove_dir(template_dir)
 
 
 class WandbHandler:
@@ -792,8 +1031,10 @@ class WandbHandler:
             id=self.wandb_args.id,
         )
 
-        # Only initialize wandb for rank zero worker
-        # each worker will generate a different id
+        # Only initialize wandb for rank zero worker or
+        # each worker could generate a different id.
+        # Usually handled by WandbLogger, but have seen cases
+        # where it fails to initialize properly.
         if self.is_rank_zero:
             wandb.run = wandb.init(**wandb_init_dict)
 
@@ -814,7 +1055,12 @@ class WandbHandler:
 
     @cached_property
     def run_exists(self) -> bool:
-        wandb_ckpt_dir = Path(self.output_dir) / wandb.run.project / wandb.run.id
+        wandb_ckpt_dir = (
+            Path(self.output_dir)
+            / self.wandb_args.project
+            / self.wandb_args.id
+            / "checkpoints"
+        )
         return wandb_ckpt_dir.is_dir() and any(wandb_ckpt_dir.iterdir())
 
     def store_configs(

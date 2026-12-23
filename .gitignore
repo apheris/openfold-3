@@ -10,3 +10,27 @@ dist
 openfold3/resources/
 tests/test_data/sample_feats.pickle
 cutlass/
+
+# default output of scripts/datasets/generate_subset_cache.py + download_subset.py
+# (and the generate-pdb-subset/download-pdb-subset pixi tasks, which run from here)
+/datasets/
+
+# User-specific claude settings; only the published OF3 skills (of3-*) are tracked.
+# Personal skills belong in ~/.claude/skills/.
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/of3-*/
+
+# User-specific pre-commit settings
+.pre-commit-config.yaml
+
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# uv environments
+.venv/
+
+# mypy cache
+.mypy_cache/

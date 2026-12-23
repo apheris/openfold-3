@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 # Copyright 2021 DeepMind Technologies Limited
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,7 +49,6 @@ class Transition(nn.Module, ABC):
             no_batch_dims=len(x.shape[:-2]),
         )
 
-    # TODO: Make this a more general function
     def _low_mem_ckpt_chunk(
         self,
         x: torch.Tensor,
@@ -65,7 +64,7 @@ class Transition(nn.Module, ABC):
             x:
                 [*, N, C_in] Input activation
             mask:
-                [*, N] Input mask
+                [*, N, 1] Input mask
             chunk_size:
                 Chunk size over chunk dim
             chunk_dim:
@@ -74,19 +73,27 @@ class Transition(nn.Module, ABC):
         Returns:
             [*, N, C_in] Loss for each sample
         """
-        chunks = []
+        ndim = x.dim()
+        x_out = torch.zeros_like(x)
         for i in range(0, x.shape[chunk_dim], chunk_size):
+            # Create slice object to slice the chunk_dim
+            slicing_object = [slice(None)] * ndim
+            slicing_object[chunk_dim] = slice(i, i + chunk_size)
+            dynamic_slice = tuple(slicing_object)
+
             l_chunk = checkpoint_section(
                 fn=self._transition,
                 args=(
-                    x[..., i : i + chunk_size, :, :],
-                    mask[..., i : i + chunk_size, :, :],
+                    x[dynamic_slice],
+                    mask[dynamic_slice],
                 ),
                 apply_ckpt=True,
                 use_reentrant=False,
             )
-            chunks.append(l_chunk)
-        return torch.cat(chunks, dim=chunk_dim)
+
+            x_out[dynamic_slice] = l_chunk
+
+        return x_out
 
     def forward(
         self,
@@ -378,59 +385,3 @@ class ConditionedTransitionBlock(nn.Module):
             a = self._transition(a=a, s=s, mask=mask)
 
         return a
-
-
-class StructureModuleTransition(nn.Module):
-    """Structure module transition.
-
-    Implements AF2 Algorithm 20 lines 8-9.
-    """
-
-    def __init__(
-        self,
-        c,
-        num_layers,
-        dropout_rate,
-        linear_init_params=lin_init.relu_transition_init,
-    ):
-        """
-        Args:
-            c: Input channel dimension
-            num_layers: Number of ReLUTransitionLayers
-            dropout_rate: Dropout rate
-            linear_init_params: Linear layer initialization parameters
-        """
-        super().__init__()
-
-        self.c = c
-        self.num_layers = num_layers
-        self.dropout_rate = dropout_rate
-
-        self.layers = nn.ModuleList(
-            [
-                ReLUTransitionLayer(
-                    num_relu_layers=2,
-                    c_in=self.c,
-                    n=1,
-                    linear_init_params=linear_init_params,
-                )
-                for _ in range(self.num_layers)
-            ]
-        )
-
-        self.dropout = nn.Dropout(self.dropout_rate)
-        self.layer_norm = LayerNorm(self.c)
-
-    def forward(self, s, mask=None):
-        if mask is None:
-            mask = s.new_ones(s.shape[:-1])
-
-        mask = mask.unsqueeze(-1)
-
-        for l in self.layers:
-            s = s + l(s, mask)
-
-        s = self.dropout(s)
-        s = self.layer_norm(s)
-
-        return s

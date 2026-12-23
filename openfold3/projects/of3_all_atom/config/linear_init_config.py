@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -90,7 +90,6 @@ diffusion_att_pair_bias_init = ConfigDict(
         "ada_ln": ada_ln_init,
         "linear_ada_out": {"bias": True, "init": "gating_ada_zero"},
         "linear_z": {"bias": False, "init": "default"},
-        "layer_norm_z": {"create_offset": False},
         "mha": att_pair_bias_mha_ada_init,
     }
 )

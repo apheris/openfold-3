@@ -1,4 +1,6 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
+# Copyright 2026 Outpace Bio, Inc.
+# Copyright 2026 Advanced Micro Devices, Inc.
 # Copyright 2025 NVIDIA Corporation
 # Copyright 2021 DeepMind Technologies Limited
 #
@@ -27,11 +29,8 @@ import torch
 from torch import nn
 
 from openfold3.core.utils.checkpointing import checkpoint_blocks
-from openfold3.core.utils.chunk_utils import (
-    CUEQ_MAX_CHUNK_SIZE,
-    DEFAULT_MAX_CHUNK_SIZE,
-    ChunkSizeTuner,
-)
+from openfold3.core.utils.chunk_utils import ChunkSizeTuner
+from openfold3.core.utils.device_utils import empty_device_cache
 
 
 # TODO: Rename to CheckpointStack and generalize any kind of block (i.e. remove
@@ -57,8 +56,8 @@ class MSAStack(nn.Module, ABC):
                 torch checkpointing will be used (DeepSpeed does not support
                 this feature)
             clear_cache_between_blocks:
-                Whether to clear CUDA's GPU memory cache between blocks of the
-                stack. Slows down each block but can reduce fragmentation
+                Whether to clear the accelerator's memory cache between blocks
+                of the stack. Slows down each block but can reduce fragmentation
             tune_chunk_size:
                 Whether to dynamically tune the module's chunk size
         """
@@ -84,6 +83,7 @@ class MSAStack(nn.Module, ABC):
         transition_ckpt_chunk_size: int | None,
         use_deepspeed_evo_attention: bool,
         use_cueq_triangle_kernels: bool,
+        use_triton_triangle_kernels: bool,
         use_lma: bool,
         msa_mask: torch.Tensor | None,
         pair_mask: torch.Tensor | None,
@@ -106,6 +106,7 @@ class MSAStack(nn.Module, ABC):
                 transition_ckpt_chunk_size=transition_ckpt_chunk_size,
                 use_deepspeed_evo_attention=use_deepspeed_evo_attention,
                 use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+                use_triton_triangle_kernels=use_triton_triangle_kernels,
                 use_lma=use_lma,
                 inplace_safe=inplace_safe,
                 _mask_trans=_mask_trans,
@@ -114,19 +115,20 @@ class MSAStack(nn.Module, ABC):
         ]
 
         if self.clear_cache_between_blocks:
+            device = m.device
 
             def block_with_cache_clear(block, *args, **kwargs):
-                torch.cuda.empty_cache()
+                empty_device_cache(device)
                 return block(*args, **kwargs)
 
             blocks = [partial(block_with_cache_clear, b) for b in blocks]
 
         if chunk_size is not None and self.chunk_size_tuner is not None:
             assert not self.training
-            max_chunk_size = (
-                CUEQ_MAX_CHUNK_SIZE
-                if use_cueq_triangle_kernels
-                else DEFAULT_MAX_CHUNK_SIZE
+            use_flash_kernels = (
+                use_cueq_triangle_kernels
+                or use_triton_triangle_kernels
+                or use_deepspeed_evo_attention
             )
             tuned_chunk_size = self.chunk_size_tuner.tune_chunk_size(
                 representative_fn=blocks[0],
@@ -137,13 +139,10 @@ class MSAStack(nn.Module, ABC):
                     m.clone(),
                     z.clone(),
                 ),
-                min_chunk_size=chunk_size,
-                max_chunk_size=max_chunk_size,
+                max_chunk_size=chunk_size,
             )
             attn_chunk = (
-                tuned_chunk_size
-                if use_cueq_triangle_kernels
-                else (tuned_chunk_size // 4)
+                tuned_chunk_size if use_flash_kernels else max(1, tuned_chunk_size // 4)
             )
             blocks = [
                 partial(
@@ -151,7 +150,7 @@ class MSAStack(nn.Module, ABC):
                     chunk_size=tuned_chunk_size,
                     # A temporary measure to address torch's occasional
                     # inability to allocate large tensors
-                    _attn_chunk_size=max(chunk_size, attn_chunk),
+                    _attn_chunk_size=attn_chunk,
                 )
                 for b in blocks
             ]
@@ -174,13 +173,14 @@ class MSAStack(nn.Module, ABC):
 
     def forward_offload(
         self,
-        input_tensors: Sequence[torch.Tensor],
+        input_tensors: list[torch.Tensor],
         msa_mask: torch.Tensor,
         pair_mask: torch.Tensor,
         chunk_size: int | None = None,
         transition_ckpt_chunk_size: int | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         _mask_trans: bool = True,
     ):
@@ -195,6 +195,7 @@ class MSAStack(nn.Module, ABC):
             transition_ckpt_chunk_size=transition_ckpt_chunk_size,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             msa_mask=msa_mask,
             pair_mask=pair_mask,
@@ -227,6 +228,7 @@ class MSAStack(nn.Module, ABC):
         transition_ckpt_chunk_size: int | None = None,
         use_deepspeed_evo_attention: bool = False,
         use_cueq_triangle_kernels: bool = False,
+        use_triton_triangle_kernels: bool = False,
         use_lma: bool = False,
         inplace_safe: bool = False,
         _mask_trans: bool = True,
@@ -269,6 +271,7 @@ class MSAStack(nn.Module, ABC):
             transition_ckpt_chunk_size=transition_ckpt_chunk_size,
             use_deepspeed_evo_attention=use_deepspeed_evo_attention,
             use_cueq_triangle_kernels=use_cueq_triangle_kernels,
+            use_triton_triangle_kernels=use_triton_triangle_kernels,
             use_lma=use_lma,
             msa_mask=msa_mask,
             pair_mask=pair_mask,

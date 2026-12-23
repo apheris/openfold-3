@@ -1,4 +1,4 @@
-# Copyright 2025 AlQuraishi Laboratory
+# Copyright 2026 AlQuraishi Laboratory
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from collections import defaultdict
 from datetime import datetime
 from typing import Literal
@@ -32,6 +33,8 @@ from openfold3.core.data.resources.residues import (
     STANDARD_RNA_RESIDUES,
     MoleculeType,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def get_pdb_id(cif_file: CIFFile, format: Literal["upper", "lower"] = "lower") -> str:
@@ -76,7 +79,7 @@ def get_release_date(cif_data: CIFBlock) -> datetime:
     return min(release_dates)
 
 
-def get_resolution(cif_data: CIFBlock) -> float:
+def get_resolution(cif_data: CIFBlock) -> float | None:
     """Get the resolution of the structure.
 
     The resolution is obtained by sequentially checking the following data items:
@@ -85,7 +88,7 @@ def get_resolution(cif_data: CIFBlock) -> float:
     - reflns.d_resolution_high
 
     and returning the first one that is found. If none of the above data items are
-    found, the function returns NaN.
+    found, the function returns None.
 
     Args:
         cif_data:
@@ -93,7 +96,7 @@ def get_resolution(cif_data: CIFBlock) -> float:
             requires one prior level of indexing into the CIFFile, (see `get_cif_block`)
 
     Returns:
-        The resolution of the structure.
+        The resolution of the structure, or None if not available.
     """
     keys_to_check = [
         ("refine", "ls_d_res_high"),
@@ -101,14 +104,14 @@ def get_resolution(cif_data: CIFBlock) -> float:
         ("reflns", "d_resolution_high"),
     ]
 
-    for key in keys_to_check:
+    for parent_key, child_key in keys_to_check:
         try:
             # as_array() because very rare structures can have multiple resolutions
             # (e.g. 7TX3)
-            resolution = cif_data[key[0]][key[1]].as_array()[0].item()
+            resolution = cif_data[parent_key][child_key].as_array()[0].item()
 
             # Try next if not specified
-            if resolution in ("?", "."):
+            if resolution in {"?", "."}:
                 continue
 
             # If successful, convert to float and return
@@ -119,9 +122,8 @@ def get_resolution(cif_data: CIFBlock) -> float:
         except KeyError:
             continue
     else:
-        resolution = float("nan")
+        return None
 
-    # dev-only: TODO remove
     assert isinstance(resolution, float), "Resolution is not a float"
 
     return resolution
@@ -323,6 +325,29 @@ def get_asym_id_to_canonical_seq_dict(
     }
 
 
+def get_author_to_label_chain_ids(
+    label_to_author: dict[str, str],
+) -> dict[str, list[str]]:
+    """Get a mapping from author (pdb_strand_id) chain ID to label asym_ids.
+
+    Multiple label asym_ids can map to the same author chain ID for homomeric
+    chains.  The returned lists are sorted by label asym_id for determinism.
+
+    Args:
+        label_to_author:
+            Dictionary mapping label asym IDs to author chain IDs.
+
+    Returns:
+        A dictionary mapping author chain IDs to sorted lists of label asym IDs.
+    """
+    author_to_labels: dict[str, list[str]] = defaultdict(list)
+    for label, author in label_to_author.items():
+        author_to_labels[author].append(label)
+    for labels in author_to_labels.values():
+        labels.sort()
+    return dict(author_to_labels)
+
+
 def get_entity_to_three_letter_codes_dict(cif_data: CIFBlock) -> dict[int, list[str]]:
     """Get a dictionary mapping entity IDs to their three-letter-code sequences.
 
@@ -396,7 +421,9 @@ def get_chain_to_three_letter_codes_dict(
     return chain_to_3l_codes_dict
 
 
-def get_ccd_atom_pair_to_bond_dict(ccd_entry: CIFBlock) -> dict[(str, str), BondType]:
+def get_ccd_atom_pair_to_bond_dict(
+    ccd_entry: CIFBlock,
+) -> dict[tuple[str, str], BondType]:
     """Gets the list of bonds from a CCD entry.
 
     Args:
@@ -475,11 +502,18 @@ def get_ccd_atom_id_to_charge_dict(ccd_entry: CIFBlock) -> dict[str, float]:
 
 def get_first_bioassembly_polymer_count(cif_data: CIFBlock) -> int:
     """Returns the number of polymer chains in the first bioassembly."""
-    return (
-        cif_data["pdbx_struct_assembly"]["oligomeric_count"]
-        .as_array(dtype=int)[0]
-        .item()
-    )
+    col = cif_data["pdbx_struct_assembly"]["oligomeric_count"]
+    raw_value = col.as_array(dtype=str)[0]
+
+    # Biotite does this too but it's undocumented, so let's keep behavior future-proof
+    if raw_value in ("?", "."):
+        logger.warning(
+            f"oligomeric_count is '{raw_value}'; "
+            "defaulting to 0 (max_polymer_chains filter will be skipped)"
+        )
+        return 0
+    else:
+        return col.as_array(dtype=int)[0].item()
 
 
 def writer_update_atom_site(
@@ -491,9 +525,20 @@ def writer_update_atom_site(
         for mt, mtn in zip(MoleculeType, MoleculeType._member_names_, strict=True)
     }
 
-    label_seq_id = cif_block["atom_site"]["label_seq_id"].as_array()
+    ligand_res_id = atom_array.res_id.astype(str)
+
+    # Non-polymer ligands do not have entity_poly_seq positions.
+    label_seq_id = cif_block["atom_site"]["label_seq_id"].as_array().astype(str)
     label_seq_id[masks["LIGAND"]] = "."
     cif_block["atom_site"]["label_seq_id"] = label_seq_id
+
+    auth_seq_id = cif_block["atom_site"]["auth_seq_id"].as_array()
+    auth_seq_id = auth_seq_id.astype(
+        np.result_type(auth_seq_id.dtype, ligand_res_id.dtype)
+    )
+    missing_auth_seq_id = masks["LIGAND"] & np.isin(auth_seq_id, [".", "?"])
+    auth_seq_id[missing_auth_seq_id] = ligand_res_id[missing_auth_seq_id]
+    cif_block["atom_site"]["auth_seq_id"] = auth_seq_id
 
     PDB_ins_code = cif_block["atom_site"]["pdbx_PDB_ins_code"].as_array()
     PDB_ins_code[masks["LIGAND"]] = "?"
